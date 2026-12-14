@@ -1817,22 +1817,35 @@ impl<'w> Resolver<'w, '_> {
             let Some(ty) = self.infer_type(from, source, operand, depth + 1, 0)? else {
                 return Ok(None);
             };
-            return Ok(match (self.container(ty)?, result_index) {
-                (Some((Container::Array { element, .. }, 0 | 1)), 1)
-                | (Some((Container::Slice(element), 0)), 1)
-                | (Some((Container::Map { value: element, .. }, 0)), 1)
+            if ty.type_expression {
+                return Ok(None);
+            }
+            let Some(underlying) = self.underlying_type(ty)? else {
+                return Ok(None);
+            };
+            // range 函数的迭代变量来自 yield 参数，保留泛型实参和声明所在包。
+            if matches!(underlying.kind, TypeKind::Function { .. }) {
+                return self.iterator_element(underlying, result_index);
+            }
+            let TypeKind::Container(container, _) = underlying.kind else {
+                return Ok(None);
+            };
+            return Ok(match ((*container, underlying.pointers), result_index) {
+                ((Container::Array { element, .. }, 0 | 1), 1)
+                | ((Container::Slice(element), 0), 1)
+                | ((Container::Map { value: element, .. }, 0), 1)
                 | (
-                    Some((
+                    (
                         Container::Channel {
                             element,
                             receive: true,
                             ..
                         },
                         0,
-                    )),
+                    ),
                     0,
                 ) => Some(element),
-                (Some((Container::Map { key, .. }, 0)), 0) => Some(key),
+                ((Container::Map { key, .. }, 0), 0) => Some(key),
                 _ => None,
             });
         }
@@ -3501,6 +3514,43 @@ impl<'w> Resolver<'w, '_> {
             }
         }
         Ok(true)
+    }
+
+    fn iterator_element(
+        &mut self,
+        iterator: TypeIdentity<'w>,
+        index: usize,
+    ) -> Result<Option<TypeIdentity<'w>>> {
+        if iterator.pointers != 0 {
+            return Ok(None);
+        }
+        let Some(mut function) = self.callable_components(iterator)? else {
+            return Ok(None);
+        };
+        if function.variadic || !function.results.is_empty() || function.parameters.len() != 1 {
+            return Ok(None);
+        }
+        let Some(callback) = self.underlying_type(function.parameters.remove(0))? else {
+            return Ok(None);
+        };
+        if callback.pointers != 0 {
+            return Ok(None);
+        }
+        let Some(yield_fn) = self.callable_components(callback)? else {
+            return Ok(None);
+        };
+        if yield_fn.variadic || yield_fn.parameters.len() > 2 || yield_fn.results.len() != 1 {
+            return Ok(None);
+        }
+        let Some(result) = self.resolve_alias(yield_fn.results[0].clone())? else {
+            return Ok(None);
+        };
+        if result.pointers != 0
+            || !matches!(&result.kind, TypeKind::Named { name, .. } if name == "bool")
+        {
+            return Ok(None);
+        }
+        Ok(yield_fn.parameters.into_iter().nth(index))
     }
 
     fn callable_components(

@@ -626,11 +626,22 @@ impl Collector<'_> {
                 self.source
                     .imported_package(resolver.workspace, package, qualifier)
         {
+            // 单实参的泛型函数调用也可能被解析为类型转换，仅在调用位置保留泛型函数。
+            let generic_call = types_only
+                && receiver.parent().and_then(|n| n.parent()).is_some_and(|n| {
+                    n.kind() == "generic_type"
+                        && n.parent()
+                            .is_some_and(|p| p.kind() == "type_conversion_expression")
+                });
             for (name, resolved) in resolver.matching_exports(package, target, |name| {
                 match_name(self.prefix, name).is_some()
             })? {
                 check_optional_cancelled(self.cancelled)?;
-                if (types_only && !matches!(resolved.symbol.kind, SymbolKind::Type))
+                let generic_function = generic_call
+                    && matches!(&resolved.symbol.kind, SymbolKind::Function(sig) if !sig.type_parameters.is_empty());
+                if (types_only
+                    && !generic_function
+                    && !matches!(resolved.symbol.kind, SymbolKind::Type))
                     || name == "_"
                     || !crate::semantic::resolver::is_exported(&name)
                 {

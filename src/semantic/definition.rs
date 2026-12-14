@@ -66,6 +66,35 @@ fn local_declaration(
     document: &DocumentSnapshot<'_>,
     reference: ReferenceQuery<'_>,
 ) -> Option<(PathBuf, Range)> {
+    // 直接接收者在当前文件声明的成员无需等待 go list，遮蔽和嵌入成员仍走完整解析。
+    if let ReferenceQuery::Member { receiver, name } = reference {
+        if receiver.kind() != "identifier" {
+            return None;
+        }
+        let binding = document.lexical_binding(receiver)?;
+        let parameters = binding.name.parent()?.parent()?;
+        let method = parameters.parent()?;
+        if method.kind() != "method_declaration"
+            || method.child_by_field_name("receiver")? != parameters
+        {
+            return None;
+        }
+        let mut ty = binding.explicit_type?;
+        if ty.kind() == "pointer_type" {
+            ty = ty.named_child(0)?;
+        }
+        if ty.kind() == "generic_type" {
+            ty = ty.child_by_field_name("type")?;
+        }
+        if ty.kind() != "type_identifier" {
+            return None;
+        }
+        let owner = &document.text()[ty.byte_range()];
+        let member = document
+            .declarations()
+            .member(owner, &document.text()[name.byte_range()])?;
+        return Some((document.path().to_owned(), member.range));
+    }
     let ReferenceQuery::Name(name) = reference else {
         return None;
     };
