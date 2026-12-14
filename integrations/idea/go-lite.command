@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 export PATH="/opt/homebrew/bin:$PATH"
-app="/Applications/IntelliJ IDEA CE.app/Contents"
-profile=IdeaGoLite252
+app="/Applications/IntelliJ IDEA Community 2026.3.app/Contents"
+profile=IdeaGoLite263
 config="$HOME/Library/Application Support/JetBrains/$profile"
 cache="$HOME/Library/Caches/JetBrains/$profile"
 logs="$HOME/Library/Logs/JetBrains/$profile"
@@ -25,7 +25,7 @@ fi
 export IDEA_VM_OPTIONS="$config/go-lite.vmoptions"
 tmp=$(mktemp "$config/go-lite.XXXXXX")
 {
-    cat "$app/bin/idea.vmoptions"
+    sed '/^-Xmx/d' "$app/bin/idea.vmoptions"
     cat <<OPTIONS
 
 -Didea.config.path=$config
@@ -37,8 +37,8 @@ tmp=$(mktemp "$config/go-lite.XXXXXX")
 -Djdk.auto.setup=false
 -XX:TieredStopAtLevel=1
 -XX:ActiveProcessorCount=4
--Xmx1024m
--XX:+UseSerialGC
+-Xmx2048m
+-XX:+UseG1GC
 OPTIONS
 } > "$tmp"
 mv "$tmp" "$IDEA_VM_OPTIONS"

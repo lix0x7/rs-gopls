@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-idea="${IDEA_HOME:-/Applications/IntelliJ IDEA CE.app/Contents}"
+idea="${IDEA_HOME:-/Applications/IntelliJ IDEA Community 2026.3.app/Contents}"
 lsp=${1:?Pass the unpacked LSP4IJ 0.30.3 directory}
 out=../../target/idea
 plugin=$out/rs-gopls-idea
