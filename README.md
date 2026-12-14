@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="#installation">Installation</a> | <a href="#benchmarks">Benchmarks</a> | <a href="#ide-setup">IDE setup</a> | <a href="#planned-features">Planned features</a>
+  <a href="#installation">Installation</a> | <a href="#goland-feature-comparison">GoLand feature comparison</a> | <a href="#benchmarks">Benchmarks</a> | <a href="#ide-setup">IDE setup</a> | <a href="#planned-features">Planned features</a>
 </p>
 
 ## Installation
@@ -42,6 +42,58 @@ Put the Go bin directory on `PATH`. The lightweight launcher downloads the exact
 | `GITHUB_TOKEN` | Send credentials only to GitHub's official HTTPS hosts. Authorization is removed on cross-origin redirects. |
 
 </details>
+
+## GoLand feature comparison
+
+The first column lists [GoLand workflows](https://www.jetbrains.com/go/). Server status follows the [LSP registrations](src/dispatch.rs) and [quick fixes](src/semantic/actions/code_action.rs). IDEA results cover this branch’s [LSP4IJ integration](integrations/idea/META-INF/plugin.xml) on macOS arm64 with IDEA 2025.2 and 2026.3.1. Definition navigation was retested on 2026.3.1. Other observations include earlier builds.
+
+**Verified cases** means the listed results were checked in IDEA. **Request observed** confirms only that IDEA called the server. **Unverified** means the complete interaction still needs checking. Server support does not guarantee full Go semantic coverage. Standalone CLI tools remain usable without IDE integration.
+
+### Editing and navigation
+
+| GoLand workflow | rs-gopls | IDEA Lite | Scope and limitations |
+| --- | --- | --- | --- |
+| Incremental edits | Supported | Unverified | Server tests cover successive unsaved edits. |
+| Completion and item details | Partial | Request observed | Member and package completion work. [Candidates and ranking](docs/goland-completion-baseline.md) can differ. |
+| Auto-import and organize imports | Partial | Unverified | Completion can add imports. The server exposes `source.organizeImports`. |
+| Hover and signature help | Supported | Unverified | Provides hover information, signatures and the active parameter. |
+| Go to definition | Supported | Verified cases | Three targets matched GoLand across a local package, the standard library and generated dependency code. |
+| Go to type definition | Supported | Unverified | Exposes a separate `typeDefinition` request. |
+| Go to implementation | Supported | Unverified | Fixtures cover interface implementations. Complex embedding and method sets need broader tests. |
+| Find usages | Supported | Unverified | Workspace references are available. Recall across large multi-module projects is unmeasured. |
+| Call and type hierarchies | Partial | Unverified | [Archived comparison](docs/goland-hierarchy-baseline.md) records 12 matches and 8 known differences. |
+| File structure and workspace symbols | Supported | Unverified | Document symbol requests were observed. Global search UI is unverified. |
+| Semantic highlighting, inlay hints and folding | Supported | Request observed | All three requests were observed. Semantic tokens use full-document responses. |
+| Symbol highlighting in a file | Supported | Unverified | Exposes `documentHighlight`. |
+| Formatting | Partial | Unverified | Uses `gofmt` for whole files. No range formatting provider. |
+
+### Semantics, diagnostics and refactoring
+
+| GoLand workflow | rs-gopls | IDEA Lite | Scope and limitations |
+| --- | --- | --- | --- |
+| Go 1.25 language and standard library | Partial | Verified cases | Verified navigation for `WaitGroup.Go` and iterator element fields. [Regression tests](tools/check_go125.py) also exercise generic aliases. |
+| Current-file diagnostics | Partial | Request observed | Pull diagnostics account for dependencies across files. Rule coverage is limited. |
+| Project-wide inspections | Unavailable | Unavailable | `workspaceDiagnostics` is false. No batch inspection report. |
+| Interprocedural nil and resource leak analysis | Unavailable | Unavailable | No equivalent data flow inspections. |
+| Quick fixes | Partial | Request observed | Handles selected unused imports, local variables and short declarations. |
+| Generate interface methods and fill struct fields | Unavailable | Unavailable | No generation actions for these tasks. |
+| Rename and conflict checks | Partial | Unverified | Fixtures cover cross-file edits and rejected conflicts. Preview and application in IDEA need verification. |
+| Extract, inline and change signature | Unavailable | Unavailable | No semantic refactoring actions for these operations. |
+| Move symbols and safe delete | Unavailable | Unavailable | No integrated reference updates or safety checks. |
+
+### Projects and developer tools
+
+| GoLand workflow | rs-gopls | IDEA Lite | Scope and limitations |
+| --- | --- | --- | --- |
+| Modules, multi-module workspaces and GOPATH | Partial | Unverified | Loads the package graph via `go list`. Module projects were tested. Multi-module UI behavior remains unverified. |
+| Go SDK selection and dependency management | Partial | Unavailable | Uses the Go toolchain from the environment. The plugin maps only `*.go`, with no SDK picker or dedicated go.mod or go.work editing. |
+| Build tags and cgo | Partial | Unverified | Package selection follows the Go build environment. Conditional builds and cross-language navigation need testing. |
+| Navigation in generated Go code | Partial | Verified cases | Verified a Kitex Go definition. Navigation to the original IDL is still pending. |
+| [External analyzers](https://www.jetbrains.com/help/go/configuring-third-party-tools.html) | Unavailable | Unavailable | This plugin does not run go vet, Staticcheck or golangci-lint or merge their diagnostics. |
+| Run and build | N/A | Unavailable | Go commands work in a terminal. No Go run configurations. |
+| Tests, subtests, benchmarks and coverage | N/A | Unavailable | No test tree, gutter actions or coverage display. |
+| Local and remote debugging | N/A | Unavailable | No Delve integration for breakpoints or variable inspection. |
+| Profiling | N/A | Unavailable | No integrated Go profiling view. |
 
 ## Benchmarks
 
