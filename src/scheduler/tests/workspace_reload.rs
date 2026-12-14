@@ -581,3 +581,38 @@ fn completed_test_view_prewarm_waits_for_interactive_completion() {
         QueryProgress::Ready(_)
     ));
 }
+
+#[test]
+fn lazy_test_view_still_finds_test_references() {
+    let project = TestProject::new();
+    let api = project.write("api.go", "package sample\nfunc Find() {}\n");
+    let test = project.write("api_test.go", "package sample\nfunc test() { Find() }\n");
+    let mut session = Session::start(&project);
+    session
+        .running()
+        .engine
+        .update_environment([("RS_GOPLS_PREWARM_TESTS".into(), "0".into())].into());
+    let production = session.running().engine.workspace_load();
+    session.deliver(production, Ok(project.workspace(&["api.go"], false)));
+    assert!(session.scheduler().prewarm.is_none());
+    session.request(1, References::METHOD, reference(&api, 1, 5));
+    let load = session
+        .scheduler()
+        .requested
+        .expect("references need tests");
+    assert!(load.include_tests);
+    session.deliver(load, Ok(test_graph(&project)));
+    session.finish_searches();
+    let rows = session
+        .reply(1)
+        .result
+        .as_ref()
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .any(|row| row["uri"] == json!(path_uri(&test).unwrap()))
+    );
+}

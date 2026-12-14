@@ -793,6 +793,10 @@ impl Engine {
     }
 
     pub(crate) fn test_view_prewarm(&self) -> Option<WorkspaceLoad> {
+        // 仅关闭后台预加载，引用搜索和测试文件仍可按需请求完整包图。
+        if self.environment().get("RS_GOPLS_PREWARM_TESTS") == Some(std::ffi::OsStr::new("0")) {
+            return None;
+        }
         let graph = self.state.workspace.as_deref()?;
         (!graph.includes_tests()
             && graph.total_load_failure().is_none()
