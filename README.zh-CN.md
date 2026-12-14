@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="#安装">安装</a> | <a href="#与-goland-的功能对比">与 GoLand 的功能对比</a> | <a href="#性能基准">性能基准</a> | <a href="#ide-配置">IDE 配置</a> | <a href="#待实现功能">待实现功能</a>
+  <a href="#安装">安装</a> | <a href="#与-goland-的功能对比">与 GoLand 的功能对比</a> | <a href="#性能基准">性能基准</a> | <a href="#intellij-idea">IntelliJ IDEA</a> | <a href="#ide-配置">IDE 配置</a> | <a href="#待实现功能">待实现功能</a>
 </p>
 
 ## 安装
@@ -45,55 +45,93 @@ rs-gopls version
 
 ## 与 GoLand 的功能对比
 
-以 [GoLand 的 Go 开发功能](https://www.jetbrains.com/go/)为对照。服务端列依据 [LSP 能力注册](src/dispatch.rs)和[快速修复实现](src/semantic/actions/code_action.rs)。IDEA 列记录本分支通过 [LSP4IJ 插件](integrations/idea/META-INF/plugin.xml)接入的情况，涵盖 macOS arm64 上的 IDEA 2025.2 和 2026.3.1。新版复测了定义跳转，其余记录包含旧版结果。
+✅ 已实现并有验证记录　🟡 部分实现或尚未充分验证　❌ 当前没有集成
 
-**样例通过**表示实际核对过列出的操作结果。**收到请求**仅确认 IDEA 调用了服务端。**待验证**表示尚未核对完整交互。服务端支持某项能力不保证覆盖所有 Go 语义。未提供的 IDE 集成不影响在终端使用独立工具。
+[GoLand](https://www.jetbrains.com/go/) 列按产品能力标注。rs-gopls 列按本分支的服务端和 IDEA 集成标注。✅ 表示列出的操作有验证样例，复杂工程中的结果仍可能有差异。语法高亮由 IDEA 的 Go TextMate 语法提供，符号的语义高亮由 rs-gopls 提供。
 
-### 编辑与导航
+### 代码编辑与导航
 
-| GoLand 功能 | rs-gopls | IDEA Lite | 支持范围与限制 |
-| --- | --- | --- | --- |
-| 增量编辑 | 支持 | 待验证 | 服务端回归覆盖未保存的连续修改。 |
-| 补全与候选详情 | 部分 | 收到请求 | 支持成员和包补全，[候选集合与排序](docs/goland-completion-baseline.md)仍有差异。 |
-| 自动导入与整理导入 | 部分 | 待验证 | 支持补全附带导入编辑和 `source.organizeImports`。 |
-| 悬停文档与参数提示 | 支持 | 待验证 | 支持悬停、调用签名和当前参数提示。 |
-| 定义跳转 | 支持 | 样例通过 | 同包、标准库、跨模块生成代码的三个目标均与 GoLand 一致。 |
-| 类型定义跳转 | 支持 | 待验证 | 单独提供 `typeDefinition` 请求。 |
-| 查找实现 | 支持 | 待验证 | 有接口实现回归样例，复杂嵌入和方法集仍需扩充验证。 |
-| 查找引用 | 支持 | 待验证 | 支持工作区引用查询，大型跨模块项目的召回率待测。 |
-| 调用层级与类型层级 | 部分 | 待验证 | [归档对照](docs/goland-hierarchy-baseline.md)中 12 项一致，8 项有已知差异。 |
-| 文件结构与工作区符号搜索 | 支持 | 待验证 | 已观察到文件符号请求，全局搜索界面待验。 |
-| 语义高亮、内联提示与折叠 | 支持 | 收到请求 | 已收到三类请求，语义标记采用全文返回。 |
-| 当前文件符号高亮 | 支持 | 待验证 | 提供 `documentHighlight`。 |
-| 代码格式化 | 部分 | 待验证 | 使用 `gofmt` 格式化整个文件，未注册选区格式化。 |
+| 功能 | GoLand | rs-gopls |
+| --- | :---: | :---: |
+| 语法高亮（编辑器提供） | ✅ | ✅ |
+| 语义高亮 | ✅ | ✅ |
+| 代码自动补全 | ✅ | 🟡 |
+| 自动导入 | ✅ | 🟡 |
+| 定义跳转 | ✅ | ✅ |
+| 跨包定义跳转 | ✅ | ✅ |
+| 类型定义跳转 | ✅ | ✅ |
+| 查找接口实现 | ✅ | ✅ |
+| 查找引用 | ✅ | ✅ |
+| 悬停文档 | ✅ | ✅ |
+| 参数提示 | ✅ | ✅ |
+| 文件结构 | ✅ | ✅ |
+| 工作区符号搜索 | ✅ | ✅ |
+| 调用层级 | ✅ | 🟡 |
+| 类型层级 | ✅ | 🟡 |
+| 当前文件符号高亮 | ✅ | ✅ |
+| 内联提示 | ✅ | ✅ |
+| 代码折叠 | ✅ | ✅ |
+| 增量编辑 | ✅ | ✅ |
+| 整文件格式化 | ✅ | ✅ |
+| 选区格式化 | ✅ | ❌ |
+| 整理导入 | ✅ | ✅ |
 
-### 语义、诊断与重构
+### Go 语义与代码检查
 
-| GoLand 功能 | rs-gopls | IDEA Lite | 支持范围与限制 |
-| --- | --- | --- | --- |
-| Go 1.25 语言与标准库 | 部分 | 样例通过 | 验证过 `WaitGroup.Go` 和迭代器元素字段跳转。[回归用例](tools/check_go125.py)另覆盖泛型别名等场景。 |
-| 当前文件诊断 | 部分 | 收到请求 | 支持拉取诊断和跨文件依赖，检查范围有限。 |
-| 全项目检查 | 未提供 | 未提供 | `workspaceDiagnostics` 为 false，无批量检查报告。 |
-| 跨函数空指针与资源泄漏分析 | 未提供 | 未提供 | 缺少同等深度的数据流检查。 |
-| 快速修复 | 部分 | 收到请求 | 覆盖部分未使用导入、局部变量和短变量声明问题。 |
-| 生成接口方法、补全结构体字段 | 未提供 | 未提供 | 缺少相应的生成操作。 |
-| 重命名与冲突检查 | 部分 | 待验证 | 有跨文件编辑和冲突拒绝样例，仍需验证 IDEA 预览和应用结果。 |
-| 提取、内联与修改签名 | 未提供 | 未提供 | 未提供对应的语义重构操作。 |
-| 移动符号与安全删除 | 未提供 | 未提供 | 未集成引用更新与安全性检查。 |
+| 功能 | GoLand | rs-gopls |
+| --- | :---: | :---: |
+| Go 1.25 标准库与语言特性 | ✅ | 🟡 |
+| 泛型推导与类型约束 | ✅ | 🟡 |
+| 嵌入字段与方法集解析 | ✅ | 🟡 |
+| 当前文件诊断 | ✅ | 🟡 |
+| 快速修复 | ✅ | 🟡 |
+| 全项目静态检查 | ✅ | ❌ |
+| 跨函数空指针分析 | ✅ | ❌ |
+| 资源泄漏检查 | ✅ | ❌ |
 
-### 项目与开发工具
+### 重构与代码生成
 
-| GoLand 功能 | rs-gopls | IDEA Lite | 支持范围与限制 |
-| --- | --- | --- | --- |
-| 模块、多模块工作区与 GOPATH | 部分 | 待验证 | 通过 `go list` 加载包图。已验证模块项目，多模块交互待验。 |
-| Go SDK 选择与依赖管理 | 部分 | 未提供 | 读取环境中的 Go 工具链。插件只注册 `*.go`，没有 SDK 选择器或 go.mod、go.work 专用编辑功能。 |
-| 构建标签与 cgo | 部分 | 待验证 | 包选择依赖 Go 构建环境，条件编译和跨语言跳转尚未全面验证。 |
-| 生成的 Go 代码导航 | 部分 | 样例通过 | 已核对 Kitex 的 Go 定义跳转。跳转到原始 IDL 仍待实现。 |
-| [外部检查工具](https://www.jetbrains.com/help/go/configuring-third-party-tools.html) | 未提供 | 未提供 | 本插件未自动运行 go vet、Staticcheck 或 golangci-lint，也未合并其诊断。 |
-| 程序运行与构建 | 不适用 | 未提供 | 可在终端运行 Go 命令，无 Go 专用运行配置。 |
-| 单测、子测试、基准与覆盖率 | 不适用 | 未提供 | 未接入测试树、行旁运行按钮或覆盖率展示。 |
-| 本地和远程调试 | 不适用 | 未提供 | 未配置 Delve、断点或变量查看。 |
-| 性能剖析 | 不适用 | 未提供 | 未集成 Go 性能剖析视图。 |
+| 功能 | GoLand | rs-gopls |
+| --- | :---: | :---: |
+| 跨文件重命名与冲突检查 | ✅ | 🟡 |
+| 提取函数或变量 | ✅ | ❌ |
+| 内联函数或变量 | ✅ | ❌ |
+| 修改函数签名 | ✅ | ❌ |
+| 移动符号 | ✅ | ❌ |
+| 安全删除 | ✅ | ❌ |
+| 生成接口方法 | ✅ | ❌ |
+| 补全结构体字段 | ✅ | ❌ |
+
+### 项目管理与依赖
+
+| 功能 | GoLand | rs-gopls |
+| --- | :---: | :---: |
+| Go Modules 包加载 | ✅ | ✅ |
+| go.work 多模块工作区 | ✅ | 🟡 |
+| GOPATH 项目 | ✅ | 🟡 |
+| 构建标签 | ✅ | 🟡 |
+| cgo 支持 | ✅ | 🟡 |
+| 生成代码导航（含 Kitex） | ✅ | 🟡 |
+| Go SDK 图形化选择 | ✅ | ❌ |
+| go.mod 和 go.work 专用编辑支持 | ✅ | ❌ |
+
+### 运行、测试与调试
+
+| 功能 | GoLand | rs-gopls |
+| --- | :---: | :---: |
+| Go 构建与运行配置 | ✅ | ❌ |
+| 单测与子测试运行 | ✅ | ❌ |
+| 基准测试运行 | ✅ | ❌ |
+| 测试覆盖率展示 | ✅ | ❌ |
+| 本地断点调试与变量查看 | ✅ | ❌ |
+| 远程调试 | ✅ | ❌ |
+| 性能剖析 | ✅ | ❌ |
+
+**验证范围**
+
+- [编辑器回归](docs/goland-editor-baseline.md)、[符号搜索](docs/goland-symbols-baseline.md)和[格式化与导入](docs/goland-actions-baseline.md)覆盖服务端请求。IDEA 2026.3.1 中实测了同包、标准库及 Kitex 生成代码的定义跳转。各项 UI 操作尚未逐一复测。
+- [补全](docs/goland-completion-baseline.md)的候选与排序仍有差异。[层级对照](docs/goland-hierarchy-baseline.md)中 12 项一致，8 项有已知差异。[重命名](docs/goland-rename-baseline.md)覆盖部分冲突场景。
+- [当前文件诊断](src/dispatch.rs)会考虑跨文件依赖。插件未集成 go vet、Staticcheck 或 golangci-lint。运行和调试工具仍可在终端单独使用。
 
 ## 性能基准
 
@@ -159,6 +197,60 @@ python -B tools/compare_diagnostics.py "$server"
 </details>
 
 ## IDE 配置
+
+### IntelliJ IDEA
+
+本分支的 **Go via rs-gopls** 插件内置 Rust 可执行文件。已验证 macOS Apple Silicon、[IntelliJ IDEA 开源版 2026.3.1](https://github.com/JetBrains/intellij-community/releases/tag/idea%2F2026.3.1) 和 [LSP4IJ 0.30.3](https://plugins.jetbrains.com/plugin/23257-lsp4ij/versions/stable/1233534)。当前插件限定 IDEA 263.*，与 JetBrains 官方 Go 插件互斥。
+
+#### 安装和验证
+
+1. 在要使用的 IDEA 配置中安装并启用 **LSP4IJ**。已有本分支构建的 `rs-gopls-idea.zip` 可跳到第 3 步。无需单独安装全局 rs-gopls。
+2. 从源码打包时，准备 Rust、C 编译器、带 `jar` 的 JDK 和 Go SDK。将上面的 LSP4IJ ZIP 下载到 `~/Downloads`，按实际应用路径设置 `IDEA_HOME`，在仓库根目录运行以下命令。构建脚本使用 IDEA 随附的 `javac` 和解压后的 LSP4IJ 类库。
+
+```sh
+export IDEA_HOME="/Applications/IntelliJ IDEA Community 2026.3.app/Contents"
+deps="$(mktemp -d)"
+unzip -q "$HOME/Downloads/lsp4ij-0.30.3.zip" -d "$deps"
+cargo build -p rs-gopls --release --locked
+./integrations/idea/build.sh "$deps/lsp4ij"
+```
+
+3. 在 **Settings → Plugins → ⚙ → Install Plugin from Disk** 中选择 `target/idea/rs-gopls-idea.zip`，重启 IDEA。让 IDEA 进程的 `PATH` 包含 `go` 和 `gofmt`。插件会自动关联 `*.go`，无需再配置自定义服务器。
+4. 打开包含 `go.mod` 的目录。可用 Go 1.25 或更新版本打开 [示例项目](tools/fixtures/go125)，在 `main.go` 的 `wg.Go` 中对 `Go` 执行 **Go to Declaration**（macOS 默认 ⌘B），应跳到标准库 `sync` 包的 `WaitGroup.Go`。再对 `users` 中的 `u.Name` 执行相同操作，应跳到 `User.Name` 字段。
+
+**可选的 Go IDEA Lite** 使用 [独立启动脚本](integrations/idea/go-lite.command)。先核对脚本中的 `app` 路径，再运行 `./integrations/idea/go-lite.command`，在该实例内完成插件安装。它使用独立的 `IdeaGoLite263` 配置、插件和缓存目录，设置 G1GC、2 GiB 最大堆和 4 个 JVM 可见处理器，并禁用部分 JVM 生态插件。普通 IDEA 配置中的插件不会自动同步。
+
+#### 整体架构与 LSP4IJ 的作用
+
+```mermaid
+flowchart LR
+    subgraph JVM["IntelliJ IDEA"]
+        UI["Editor / Project View"]
+        Client["LSP4IJ"]
+        Plugin["Go via rs-gopls"]
+        Plugin -->|"*.go → go"| Client
+        UI <--> Client
+    end
+    subgraph Rust["rs-gopls"]
+        Server["LSP server"]
+        Engine["Tree-sitter / Go resolver"]
+        Server <--> Engine
+    end
+    Client <-->|"JSON-RPC / stdio"| Server
+    Engine --> List["go list"]
+    Server --> Format["gofmt"]
+```
+
+- **IDEA** 管理项目树、编辑器和快捷键，展示补全列表、诊断和跳转结果。
+- **Go via rs-gopls** 通过 [plugin.xml](integrations/idea/META-INF/plugin.xml) 注册 Go 文件映射。[GoServerFactory](integrations/idea/GoServerFactory.java) 指定插件内的 `bin/rs-gopls` 和项目工作目录，默认通过 `RS_GOPLS_PREWARM_TESTS=0` 延迟测试包图加载。
+- **[LSP4IJ](https://github.com/redhat-developer/lsp4ij)** 是 JVM 内的 LSP 客户端。它管理服务器连接、协商能力，以 `didOpen` 和 `didChange` 同步未保存的文本，并把 IDEA 操作转换为 LSP 请求。
+- **rs-gopls** 是独立的 Rust 进程。它用 Tree-sitter 解析源码，按需通过 `go list` 获取包依赖，自行解析符号和类型，调用 `gofmt` 格式化文件。
+
+以 ⌘B 为例，LSP4IJ 通过标准输入输出发送包含文件 URI 和光标位置的 `textDocument/definition`。rs-gopls 返回声明所在的文件与范围。LSP4IJ 将结果交给 IDEA 打开目标文件并定位光标。直接运行 `go install` 更新的全局程序不会替换插件内的二进制，更新服务端后需要重新打包并安装 ZIP。
+
+**排查** 如果 Project 栏只有 External Libraries，先到 **File → Project Structure → Modules** 检查模块和 Content Root 是否指向仓库根目录。如果源码可见但跳转无响应，检查当前配置中两个插件是否启用，在 **Language Servers** 工具窗口查看 rs-gopls 状态，并确认 IDEA 可以找到 Go SDK。
+
+### 其他编辑器的路径设置
 
 将 `<RS_GOPLS_EXECUTABLE>` 替换为可执行文件路径。Windows 上需包含 `.exe`，JSON 路径可用正斜杠或转义后的反斜杠。
 

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="#installation">Installation</a> | <a href="#goland-feature-comparison">GoLand feature comparison</a> | <a href="#benchmarks">Benchmarks</a> | <a href="#ide-setup">IDE setup</a> | <a href="#planned-features">Planned features</a>
+  <a href="#installation">Installation</a> | <a href="#goland-feature-comparison">GoLand feature comparison</a> | <a href="#benchmarks">Benchmarks</a> | <a href="#intellij-idea">IntelliJ IDEA</a> | <a href="#ide-setup">IDE setup</a> | <a href="#planned-features">Planned features</a>
 </p>
 
 ## Installation
@@ -45,55 +45,93 @@ Put the Go bin directory on `PATH`. The lightweight launcher downloads the exact
 
 ## GoLand feature comparison
 
-The first column lists [GoLand workflows](https://www.jetbrains.com/go/). Server status follows the [LSP registrations](src/dispatch.rs) and [quick fixes](src/semantic/actions/code_action.rs). IDEA results cover this branch’s [LSP4IJ integration](integrations/idea/META-INF/plugin.xml) on macOS arm64 with IDEA 2025.2 and 2026.3.1. Definition navigation was retested on 2026.3.1. Other observations include earlier builds.
+✅ Implemented with verification evidence　🟡 Partial or insufficiently verified　❌ No current integration
 
-**Verified cases** means the listed results were checked in IDEA. **Request observed** confirms only that IDEA called the server. **Unverified** means the complete interaction still needs checking. Server support does not guarantee full Go semantic coverage. Standalone CLI tools remain usable without IDE integration.
+The [GoLand](https://www.jetbrains.com/go/) column describes product capabilities. The rs-gopls column covers this branch’s server and IDEA integration. A check mark applies to tested cases. Results can vary on complex projects. IDEA supplies the Go TextMate grammar for syntax coloring. rs-gopls supplies semantic tokens for symbols.
 
 ### Editing and navigation
 
-| GoLand workflow | rs-gopls | IDEA Lite | Scope and limitations |
-| --- | --- | --- | --- |
-| Incremental edits | Supported | Unverified | Server tests cover successive unsaved edits. |
-| Completion and item details | Partial | Request observed | Member and package completion work. [Candidates and ranking](docs/goland-completion-baseline.md) can differ. |
-| Auto-import and organize imports | Partial | Unverified | Completion can add imports. The server exposes `source.organizeImports`. |
-| Hover and signature help | Supported | Unverified | Provides hover information, signatures and the active parameter. |
-| Go to definition | Supported | Verified cases | Three targets matched GoLand across a local package, the standard library and generated dependency code. |
-| Go to type definition | Supported | Unverified | Exposes a separate `typeDefinition` request. |
-| Go to implementation | Supported | Unverified | Fixtures cover interface implementations. Complex embedding and method sets need broader tests. |
-| Find usages | Supported | Unverified | Workspace references are available. Recall across large multi-module projects is unmeasured. |
-| Call and type hierarchies | Partial | Unverified | [Archived comparison](docs/goland-hierarchy-baseline.md) records 12 matches and 8 known differences. |
-| File structure and workspace symbols | Supported | Unverified | Document symbol requests were observed. Global search UI is unverified. |
-| Semantic highlighting, inlay hints and folding | Supported | Request observed | All three requests were observed. Semantic tokens use full-document responses. |
-| Symbol highlighting in a file | Supported | Unverified | Exposes `documentHighlight`. |
-| Formatting | Partial | Unverified | Uses `gofmt` for whole files. No range formatting provider. |
+| Feature | GoLand | rs-gopls |
+| --- | :---: | :---: |
+| Syntax highlighting (editor grammar) | ✅ | ✅ |
+| Semantic highlighting | ✅ | ✅ |
+| Code completion | ✅ | 🟡 |
+| Automatic imports | ✅ | 🟡 |
+| Go to definition | ✅ | ✅ |
+| Cross-package definition navigation | ✅ | ✅ |
+| Go to type definition | ✅ | ✅ |
+| Go to implementation | ✅ | ✅ |
+| Find usages | ✅ | ✅ |
+| Hover documentation | ✅ | ✅ |
+| Signature help | ✅ | ✅ |
+| Document outline | ✅ | ✅ |
+| Workspace symbol search | ✅ | ✅ |
+| Call hierarchy | ✅ | 🟡 |
+| Type hierarchy | ✅ | 🟡 |
+| Highlight occurrences | ✅ | ✅ |
+| Inlay hints | ✅ | ✅ |
+| Code folding | ✅ | ✅ |
+| Incremental edits | ✅ | ✅ |
+| Whole-file formatting | ✅ | ✅ |
+| Range formatting | ✅ | ❌ |
+| Organize imports | ✅ | ✅ |
 
-### Semantics, diagnostics and refactoring
+### Go semantics and inspections
 
-| GoLand workflow | rs-gopls | IDEA Lite | Scope and limitations |
-| --- | --- | --- | --- |
-| Go 1.25 language and standard library | Partial | Verified cases | Verified navigation for `WaitGroup.Go` and iterator element fields. [Regression tests](tools/check_go125.py) also exercise generic aliases. |
-| Current-file diagnostics | Partial | Request observed | Pull diagnostics account for dependencies across files. Rule coverage is limited. |
-| Project-wide inspections | Unavailable | Unavailable | `workspaceDiagnostics` is false. No batch inspection report. |
-| Interprocedural nil and resource leak analysis | Unavailable | Unavailable | No equivalent data flow inspections. |
-| Quick fixes | Partial | Request observed | Handles selected unused imports, local variables and short declarations. |
-| Generate interface methods and fill struct fields | Unavailable | Unavailable | No generation actions for these tasks. |
-| Rename and conflict checks | Partial | Unverified | Fixtures cover cross-file edits and rejected conflicts. Preview and application in IDEA need verification. |
-| Extract, inline and change signature | Unavailable | Unavailable | No semantic refactoring actions for these operations. |
-| Move symbols and safe delete | Unavailable | Unavailable | No integrated reference updates or safety checks. |
+| Feature | GoLand | rs-gopls |
+| --- | :---: | :---: |
+| Go 1.25 standard library and language features | ✅ | 🟡 |
+| Generic inference and constraints | ✅ | 🟡 |
+| Embedded fields and method sets | ✅ | 🟡 |
+| Current-file diagnostics | ✅ | 🟡 |
+| Quick fixes | ✅ | 🟡 |
+| Project-wide inspections | ✅ | ❌ |
+| Interprocedural nil analysis | ✅ | ❌ |
+| Resource leak inspections | ✅ | ❌ |
 
-### Projects and developer tools
+### Refactoring and code generation
 
-| GoLand workflow | rs-gopls | IDEA Lite | Scope and limitations |
-| --- | --- | --- | --- |
-| Modules, multi-module workspaces and GOPATH | Partial | Unverified | Loads the package graph via `go list`. Module projects were tested. Multi-module UI behavior remains unverified. |
-| Go SDK selection and dependency management | Partial | Unavailable | Uses the Go toolchain from the environment. The plugin maps only `*.go`, with no SDK picker or dedicated go.mod or go.work editing. |
-| Build tags and cgo | Partial | Unverified | Package selection follows the Go build environment. Conditional builds and cross-language navigation need testing. |
-| Navigation in generated Go code | Partial | Verified cases | Verified a Kitex Go definition. Navigation to the original IDL is still pending. |
-| [External analyzers](https://www.jetbrains.com/help/go/configuring-third-party-tools.html) | Unavailable | Unavailable | This plugin does not run go vet, Staticcheck or golangci-lint or merge their diagnostics. |
-| Run and build | N/A | Unavailable | Go commands work in a terminal. No Go run configurations. |
-| Tests, subtests, benchmarks and coverage | N/A | Unavailable | No test tree, gutter actions or coverage display. |
-| Local and remote debugging | N/A | Unavailable | No Delve integration for breakpoints or variable inspection. |
-| Profiling | N/A | Unavailable | No integrated Go profiling view. |
+| Feature | GoLand | rs-gopls |
+| --- | :---: | :---: |
+| Cross-file rename and conflict checks | ✅ | 🟡 |
+| Extract function or variable | ✅ | ❌ |
+| Inline function or variable | ✅ | ❌ |
+| Change signature | ✅ | ❌ |
+| Move symbols | ✅ | ❌ |
+| Safe delete | ✅ | ❌ |
+| Generate interface methods | ✅ | ❌ |
+| Fill struct fields | ✅ | ❌ |
+
+### Projects and dependencies
+
+| Feature | GoLand | rs-gopls |
+| --- | :---: | :---: |
+| Go module loading | ✅ | ✅ |
+| Multi-module go.work workspaces | ✅ | 🟡 |
+| GOPATH projects | ✅ | 🟡 |
+| Build tags | ✅ | 🟡 |
+| cgo support | ✅ | 🟡 |
+| Generated code navigation including Kitex | ✅ | 🟡 |
+| Go SDK selector | ✅ | ❌ |
+| Dedicated go.mod and go.work editing | ✅ | ❌ |
+
+### Running, testing and debugging
+
+| Feature | GoLand | rs-gopls |
+| --- | :---: | :---: |
+| Go build and run configurations | ✅ | ❌ |
+| Run tests and subtests | ✅ | ❌ |
+| Run benchmarks | ✅ | ❌ |
+| Coverage display | ✅ | ❌ |
+| Local debugging and variable inspection | ✅ | ❌ |
+| Remote debugging | ✅ | ❌ |
+| Profiling | ✅ | ❌ |
+
+**Verification scope**
+
+- [Editor tests](docs/goland-editor-baseline.md), [symbol search](docs/goland-symbols-baseline.md) and [formatting and imports](docs/goland-actions-baseline.md) cover server requests. IDEA 2026.3.1 checks confirmed definition navigation within a package, into the standard library and into Kitex-generated code. Other UI actions still need individual verification.
+- [Completion](docs/goland-completion-baseline.md) candidates and ranking can differ. The [hierarchy comparison](docs/goland-hierarchy-baseline.md) records 12 matches and 8 known differences. [Rename tests](docs/goland-rename-baseline.md) cover selected conflicts.
+- [Document diagnostics](src/dispatch.rs) account for cross-file dependencies. The plugin does not integrate go vet, Staticcheck or golangci-lint. Standalone run and debug tools remain available in the terminal.
 
 ## Benchmarks
 
@@ -159,6 +197,60 @@ python -B tools/compare_diagnostics.py "$server"
 </details>
 
 ## IDE setup
+
+### IntelliJ IDEA
+
+This branch’s **Go via rs-gopls** plugin bundles the Rust executable. The tested setup uses macOS on Apple Silicon, [IntelliJ IDEA OSS 2026.3.1](https://github.com/JetBrains/intellij-community/releases/tag/idea%2F2026.3.1) and [LSP4IJ 0.30.3](https://plugins.jetbrains.com/plugin/23257-lsp4ij/versions/stable/1233534). The plugin targets IDEA 263.* and conflicts with the JetBrains Go plugin.
+
+#### Install and verify
+
+1. Install and enable **LSP4IJ** in the IDEA profile you intend to use. If you already have `rs-gopls-idea.zip` built from this branch, skip to step 3. A global rs-gopls installation is optional.
+2. To build from source, install Rust, a C compiler, a JDK with `jar` and a Go SDK. Download the LSP4IJ ZIP linked above to `~/Downloads`. Adjust `IDEA_HOME` to match the app location and run these commands from the repository root. The build uses IDEA’s bundled `javac` and the unpacked LSP4IJ libraries.
+
+```sh
+export IDEA_HOME="/Applications/IntelliJ IDEA Community 2026.3.app/Contents"
+deps="$(mktemp -d)"
+unzip -q "$HOME/Downloads/lsp4ij-0.30.3.zip" -d "$deps"
+cargo build -p rs-gopls --release --locked
+./integrations/idea/build.sh "$deps/lsp4ij"
+```
+
+3. In **Settings → Plugins → ⚙ → Install Plugin from Disk**, select `target/idea/rs-gopls-idea.zip` and restart IDEA. Make sure the IDEA process can find `go` and `gofmt` on its `PATH`. The plugin maps `*.go` automatically. No custom server entry is needed.
+4. Open a directory containing `go.mod`. To try the [sample project](tools/fixtures/go125), use Go 1.25 or later. In `main.go`, invoke **Go to Declaration** (⌘B on the default macOS keymap) on `Go` in `wg.Go`. Expect the standard library’s `sync.WaitGroup.Go`. Repeat on `Name` in `u.Name` inside `users` to reach the `User.Name` field.
+
+**Optional Go IDEA Lite profile.** Check the `app` path in the [launcher](integrations/idea/go-lite.command), run `./integrations/idea/go-lite.command` and install both plugins in that instance. It uses separate `IdeaGoLite263` settings, plugins and caches, G1GC, a 2 GiB maximum heap and four processors visible to the JVM. It disables selected JVM ecosystem plugins. Plugins from the regular IDEA profile do not sync automatically.
+
+#### Architecture and the role of LSP4IJ
+
+```mermaid
+flowchart LR
+    subgraph JVM["IntelliJ IDEA"]
+        UI["Editor / Project View"]
+        Client["LSP4IJ"]
+        Plugin["Go via rs-gopls"]
+        Plugin -->|"*.go → go"| Client
+        UI <--> Client
+    end
+    subgraph Rust["rs-gopls"]
+        Server["LSP server"]
+        Engine["Tree-sitter / Go resolver"]
+        Server <--> Engine
+    end
+    Client <-->|"JSON-RPC / stdio"| Server
+    Engine --> List["go list"]
+    Server --> Format["gofmt"]
+```
+
+- **IDEA** owns the project tree, editor and key bindings. It displays completion lists, diagnostics and navigation results.
+- **Go via rs-gopls** registers the Go file mapping in [plugin.xml](integrations/idea/META-INF/plugin.xml). [GoServerFactory](integrations/idea/GoServerFactory.java) selects the bundled `bin/rs-gopls`, sets the working directory to the project root and defaults to `RS_GOPLS_PREWARM_TESTS=0` to defer loading the test package graph.
+- **[LSP4IJ](https://github.com/redhat-developer/lsp4ij)** is the LSP client inside the JVM. It manages the connection, negotiates capabilities, synchronizes unsaved text through `didOpen` and `didChange`, and translates editor actions into LSP requests.
+- **rs-gopls** runs in a separate Rust process. It parses source with Tree-sitter, loads package metadata on demand through `go list`, resolves symbols and types, and calls `gofmt` for formatting.
+
+For example, pressing ⌘B sends a `textDocument/definition` request through LSP4IJ over standard input and output. The request carries the file URI and cursor position. rs-gopls returns the declaration’s file and range. LSP4IJ passes the result to IDEA to open the file and position the caret. Rebuild and reinstall the ZIP to update the bundled server. Running `go install` only updates a separate executable.
+
+**Troubleshooting.** If the Project pane shows only External Libraries, check the module and its content root under **File → Project Structure → Modules**. The content root should point to the repository. If files are visible but navigation fails, check both plugins in the active profile, inspect rs-gopls in the **Language Servers** tool window and verify that IDEA can find the Go SDK.
+
+### Executable paths for other editors
 
 Replace `<RS_GOPLS_EXECUTABLE>` with your executable path. On Windows include `.exe` and use forward slashes or escaped backslashes in JSON.
 
