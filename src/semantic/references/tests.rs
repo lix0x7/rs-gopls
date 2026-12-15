@@ -1296,6 +1296,61 @@ fn overlay_imports_invalidate_only_scopes_that_consult_the_changed_edges() {
 }
 
 #[test]
+fn reference_scope_tracks_the_first_test_drafts_and_their_actual_owners() {
+    let project = TestProject::new();
+    let target = project.write(
+        "main.go",
+        "package sample\nvar Needle int\nvar _ = OnlyTest\n",
+    );
+    let inside = project.root.join("inside_test.go");
+    let peer = project.root.join("peer_test.go");
+    let outside = project.root.join("outside_test.go");
+    let mut engine = engine(&project, &["main.go"]);
+    let pos = Position::new(1, 4);
+    assert!(scoped_references(&mut engine, &target, pos, false, false).is_empty());
+    engine
+        .open(
+            inside.clone(),
+            "package sample\nvar OnlyTest = Needle\n".into(),
+            1,
+        )
+        .unwrap();
+    engine
+        .open(peer.clone(), "package sample\nvar _ = OnlyTest\n".into(), 1)
+        .unwrap();
+    let internal_use = (inside.clone(), span(1, 15, 21));
+    assert_eq!(
+        scoped_references(&mut engine, &target, pos, false, false),
+        [internal_use.clone()]
+    );
+    engine.open(outside.clone(),
+        "package sample_test\nimport \"example.test/sample\"\nvar _ = sample.Needle\nvar _ = sample.OnlyTest\n".into(), 1).unwrap();
+    let external_use = (outside.clone(), span(2, 15, 21));
+    assert_eq!(
+        scoped_references(&mut engine, &target, pos, false, false),
+        [internal_use.clone(), external_use.clone()]
+    );
+    assert_eq!(
+        references(&mut engine, &inside, pos, false),
+        [(peer.clone(), span(1, 8, 16))]
+    );
+    replace(
+        &mut engine,
+        &peer,
+        "package sample_test\nvar _ = OnlyTest\n",
+        2,
+    );
+    assert!(references(&mut engine, &inside, pos, false).is_empty());
+    engine.close(&inside);
+    assert_eq!(
+        scoped_references(&mut engine, &target, pos, false, false),
+        [external_use]
+    );
+    engine.close(&outside);
+    assert!(scoped_references(&mut engine, &target, pos, false, false).is_empty());
+}
+
+#[test]
 fn reference_scope_follows_draft_build_constraints_and_test_graph_membership() {
     let project = TestProject::new();
     let target = project.write(

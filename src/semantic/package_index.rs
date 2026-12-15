@@ -26,7 +26,7 @@ pub(super) struct PackageDeclKey {
     pub(super) directory: PathBuf,
     pub(super) name: String,
     pub(super) origin: PackageDeclOrigin,
-    private_name_owner: String,
+    pub(super) private_name_owner: String,
     for_test: Option<String>,
     load_error: bool,
     includes_tests: bool,
@@ -770,6 +770,87 @@ mod tests {
     }
 
     #[test]
+    fn test_draft_selection_keeps_unrelated_live_and_exact_indexes() {
+        let project = TestProject::new();
+        project.write("a.go", "package sample\nvar Production int\n");
+        let prod = "example.test/sample";
+        let mut engine = Engine::new(project.root.clone());
+        assert!(
+            engine.install_workspace(engine.workspace_load(), project.workspace(&["a.go"], true))
+        );
+        let regular = project.root.join("regular.go");
+        let internal = project.root.join("inside_test.go");
+        let external = project.root.join("outside_test.go");
+        let moving = project.root.join("moving_test.go");
+        engine
+            .open(
+                regular.clone(),
+                "package sample\nvar Ordinary int\n".into(),
+                1,
+            )
+            .unwrap();
+        let production = index_by_id(&mut engine, prod);
+        let memo = QueryReadMemo::default();
+        assert!(Arc::ptr_eq(
+            &production,
+            &lookup(&mut engine, prod, &memo).unwrap()
+        ));
+        engine
+            .open(
+                internal.clone(),
+                "package sample\nvar Internal int\n".into(),
+                1,
+            )
+            .unwrap();
+        engine
+            .open(
+                external.clone(),
+                "package sample_test\nvar External int\n".into(),
+                1,
+            )
+            .unwrap();
+        let [inside, outside] = [&internal, &external].map(|path| {
+            let mut snap = engine.snapshot();
+            let doc = snap.document(path).unwrap().unwrap();
+            snap.active_package(snap.workspace().unwrap(), doc.indexed())
+                .unwrap()
+                .id()
+                .to_owned()
+        });
+        let inner = index_by_id(&mut engine, &inside);
+        let outer = index_by_id(&mut engine, &outside);
+        assert_eq!(inner.files.len(), 3);
+        assert_eq!(outer.files, [external.clone()]);
+        engine
+            .open(moving.clone(), "package sample\nvar Moved int\n".into(), 1)
+            .unwrap();
+        assert!(lookup(&mut engine, &inside, &QueryReadMemo::default()).is_none());
+        assert!(Arc::ptr_eq(&outer, &index_by_id(&mut engine, &outside)));
+        let has_moved = |engine: &mut Engine, id| {
+            !index_by_id(engine, id)
+                .candidates(PackageLookup::Symbol("Moved", None))
+                .is_empty()
+        };
+        assert!(has_moved(&mut engine, &inside));
+        assert!(!has_moved(&mut engine, prod));
+        replace(
+            &mut engine,
+            &moving,
+            "package sample_test\nvar Moved int\n",
+            2,
+        );
+        assert!(!has_moved(&mut engine, &inside));
+        assert!(has_moved(&mut engine, &outside));
+        engine.close(&moving);
+        assert!(!has_moved(&mut engine, &outside));
+        assert!(engine.query_overlays_current(&memo));
+        assert!(Arc::ptr_eq(&production, &index_by_id(&mut engine, prod)));
+        engine.close(&regular);
+        assert!(!engine.query_overlays_current(&memo));
+        assert!(lookup(&mut engine, &inside, &QueryReadMemo::default()).is_none());
+    }
+
+    #[test]
     fn exact_overlay_indexes_follow_selected_files_and_preserve_disk_variants() {
         let project = TestProject::new();
         let source_text = "package sample\nvar Production int\n";
@@ -1201,6 +1282,7 @@ mod tests {
                 &LivePackageKey {
                     graph: engine.state.completion_graph_generation,
                     id: id.to_owned(),
+                    production: None,
                 },
                 &live,
             );

@@ -15,6 +15,7 @@ use crate::go_environment::GoEnvironment;
 use crate::workspace_roots::{folder_groups, use_module_auto};
 
 mod capacity;
+mod drafts;
 mod graph;
 mod inputs;
 mod load_trace;
@@ -64,8 +65,9 @@ pub(crate) struct PackageLoadError {
     pub column: Option<u32>,
 }
 
+#[derive(Clone)]
 pub struct Package {
-    number: PackageId,
+    number: Option<PackageId>,
     id: Arc<str>,
     raw_import_path: Arc<str>,
     raw_for_test: Option<Arc<str>>,
@@ -93,6 +95,7 @@ pub struct Workspace {
     group_imports: Vec<Box<[(NameId, PackageId)]>>,
     stub_contexts: Vec<Option<stub_context::Context>>,
     packages: Vec<Package>,
+    draft_tests: OnceLock<Box<[drafts::TestViews]>>,
     package_order: Box<[PackageId]>,
     names: Names,
     files: Files,
@@ -332,7 +335,10 @@ impl Workspace {
             .into_iter()
             .map(|staged| staged.finish(&names))
             .collect();
-        let mut package_order: Vec<_> = packages.iter().map(|package| package.number).collect();
+        let mut package_order: Vec<_> = packages
+            .iter()
+            .map(|package| package.number.expect("listed package"))
+            .collect();
         package_order.sort_unstable_by_key(|number| packages[number.index()].id());
         let mut importers = importers;
         let importers = packages
@@ -374,7 +380,7 @@ impl Workspace {
                             package.groups.contains(&group) && !previous.groups.contains(&group)
                         })
                 }) {
-                    key.owner = Some(package.number);
+                    key.owner = package.number;
                 }
             }
         }
@@ -396,6 +402,7 @@ impl Workspace {
             group_imports,
             stub_contexts: Vec::new(),
             packages,
+            draft_tests: OnceLock::new(),
             package_order: package_order.into_boxed_slice(),
             names,
             files,
@@ -726,9 +733,12 @@ impl Workspace {
     }
 
     pub fn package(&self, import_path: &str) -> Option<&Package> {
-        let name = self.names.ids.get(import_path)?;
-        let id = self.names.package(*name)?;
-        Some(&self.packages[id.index()])
+        if let Some(&name) = self.names.ids.get(import_path)
+            && let Some(id) = self.names.package(name)
+        {
+            return Some(&self.packages[id.index()]);
+        }
+        self.draft_test_by_id(import_path)
     }
 
     pub(crate) fn navigation_packages(&self) -> impl Iterator<Item = &Package> {
@@ -738,6 +748,29 @@ impl Workspace {
     }
 
     pub fn resolve_import(&self, from: &Package, import_path: &str) -> Option<&Package> {
+        let target = self.resolve_build_import(from, import_path)?;
+        self.source_import_target(from, target)
+    }
+
+    // go list can redirect an external test's import of the package under
+    // test to its in-package test binary. Keep the graph edges for reverse
+    // searches, but resolve source names against the production package.
+    fn source_import_target<'w>(
+        &'w self,
+        from: &Package,
+        target: &'w Package,
+    ) -> Option<&'w Package> {
+        if !target.is_production()
+            && from.for_test == target.for_test
+            && from.import_path().strip_suffix("_test") == target.test_of()
+            && target.test_of() == Some(target.import_path())
+        {
+            return self.package(target.for_test.as_deref()?);
+        }
+        Some(target)
+    }
+
+    fn resolve_build_import(&self, from: &Package, import_path: &str) -> Option<&Package> {
         let name = *self.names.ids.get(import_path)?;
         if let Some(target) = from.import_target(name) {
             return Some(&self.packages[target?.index()]);
@@ -767,7 +800,7 @@ impl Workspace {
         let id = from
             .import_target(name)
             .unwrap_or_else(|| self.group_import_by_id(group, name))?;
-        Some(&self.packages[id.index()])
+        self.source_import_target(from, &self.packages[id.index()])
     }
 
     pub(crate) fn matches_import_variant(
@@ -785,15 +818,6 @@ impl Workspace {
                     .is_some_and(|package| self.package_in_group(package, group)),
             }
         })
-    }
-
-    pub(crate) fn package_of_draft(&self, path: &Path, name: &str) -> Option<&Package> {
-        let directory = path_key(path.parent()?);
-        let mut packages = self.navigation_packages().filter(|package| {
-            package.is_production() && *package.directory == directory && package.name() == name
-        });
-        let package = packages.next()?;
-        packages.next().is_none().then_some(package)
     }
 
     pub(crate) fn same_package_variants<'w>(
@@ -850,8 +874,10 @@ impl Workspace {
         &'a self,
         package: &Package,
     ) -> impl Iterator<Item = &'a Package> {
-        self.importers[package.number.index()]
-            .iter()
+        package
+            .number
+            .into_iter()
+            .flat_map(|number| self.importers[number.index()].iter())
             .map(|id| &self.packages[id.index()])
     }
 
@@ -875,12 +901,18 @@ impl Workspace {
             .file_stem()
             .is_some_and(|name| name.to_string_lossy().ends_with("_test"));
         let mut queue = Vec::new();
+        let mut affected = HashSet::new();
         for package in self.navigation_packages() {
             if let Some(cancel) = cancel {
                 cancel.check()?;
             }
-            if *package.directory == directory && (!only_tests || !package.is_production()) {
-                queue.push(package.number);
+            if *package.directory == directory {
+                let id = package.number.expect("listed package");
+                if only_tests && package.is_production() {
+                    self.include_draft_tests(id, &mut affected);
+                } else {
+                    queue.push(id);
+                }
             }
         }
         if queue.is_empty() && !only_tests {
@@ -893,15 +925,12 @@ impl Workspace {
                 cancel.check()?;
             }
             if dirty.insert(id) {
+                affected.insert(self.packages[id.index()].id().to_owned());
+                self.include_draft_tests(id, &mut affected);
                 queue.extend(self.importers[id.index()].iter().copied());
             }
         }
-        Ok(Some(
-            dirty
-                .into_iter()
-                .map(|id| self.packages[id.index()].id().to_owned())
-                .collect(),
-        ))
+        Ok(Some(affected))
     }
 }
 
@@ -1477,7 +1506,7 @@ impl PackageListing {
             let number = PackageId::new(self.packages.len())?;
             let owner = StagedPackage {
                 data: Package {
-                    number,
+                    number: Some(number),
                     id: Arc::clone(self.names.value(id)),
                     raw_import_path: Arc::clone(self.names.value(raw)),
                     raw_for_test,
@@ -1559,7 +1588,7 @@ impl PackageListing {
             existing.groups.push(group);
             return Some(id);
         }
-        variants.push(owner.data.number);
+        variants.push(owner.data.number.expect("listed package"));
         None
     }
 }
@@ -1737,10 +1766,17 @@ mod tests {
         );
         assert_eq!(
             promoted
-                .resolve_import(external, base.import_path())
+                .resolve_build_import(external, base.import_path())
                 .unwrap()
                 .id(),
             internal.id()
+        );
+        assert_eq!(
+            promoted
+                .resolve_import(external, base.import_path())
+                .unwrap()
+                .id(),
+            base.id()
         );
         for target in [base, internal] {
             assert_eq!(

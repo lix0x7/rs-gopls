@@ -386,8 +386,9 @@ impl PendingProbe {
                 // Graph identity covers disk selection. Only the draft suffix can
                 // differ for the same selected package in the same graph.
                 let captured = &summary.files[package.file_count()..];
-                let drafts = resolver.indexes.drafts.get(&package.directory_and_name());
-                captured.iter().eq(drafts.into_iter().flatten().copied())
+                captured
+                    .iter()
+                    .eq(resolver.indexes.drafts.for_package(package))
             })
             && result
                 .files

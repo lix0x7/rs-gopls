@@ -149,7 +149,7 @@ pub(crate) struct DiagnosticKeys {
 pub(super) struct SemanticInputs {
     pub(super) fingerprint: u64,
     pub(super) files: HashSet<PathBuf>,
-    pub(super) draft_groups: HashMap<PathBuf, HashSet<String>>,
+    pub(super) draft_groups: HashSet<Arc<str>>,
 }
 
 impl DiagnosticKeys {
@@ -171,17 +171,15 @@ impl DiagnosticKeys {
     pub(in crate::semantic) fn invalidate_file<'a>(
         &mut self,
         path: &Path,
-        drafts: impl IntoIterator<Item = (&'a Path, &'a str)> + Clone,
+        drafts: impl IntoIterator<Item = &'a str> + Clone,
     ) {
         self.entries.retain(|document, inputs| {
             document != path
                 && !inputs.files.contains(path)
-                && !drafts.clone().into_iter().any(|(directory, name)| {
-                    inputs
-                        .draft_groups
-                        .get(directory)
-                        .is_some_and(|names| names.contains(name))
-                })
+                && !drafts
+                    .clone()
+                    .into_iter()
+                    .any(|id| inputs.draft_groups.contains(id))
         });
     }
 

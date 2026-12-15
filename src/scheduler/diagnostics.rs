@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use lsp_server::{Connection, ErrorCode, RequestId};
 use lsp_types::{
-    CodeActionKind, DocumentDiagnosticReportKind, FullDocumentDiagnosticReport,
+    CodeActionKind, Diagnostic, DocumentDiagnosticReportKind, FullDocumentDiagnosticReport,
     PublishDiagnosticsParams, Range, UnchangedDocumentDiagnosticReport, Uri,
 };
 use serde_json::{Value, json};
@@ -113,17 +113,13 @@ impl Consumer {
                 if let Some(fields) = fields {
                     rpc_telemetry::diagnostic_response(&id, fields);
                 }
-                let result = if previous.as_ref() == Some(&report.result_id) {
-                    DocumentDiagnosticReportKind::Unchanged(UnchangedDocumentDiagnosticReport {
-                        result_id: report.result_id.clone(),
-                    })
-                } else {
-                    DocumentDiagnosticReportKind::Full(FullDocumentDiagnosticReport {
-                        result_id: Some(report.result_id.clone()),
-                        items: report.to_lsp_diagnostics(),
-                    })
-                };
-                send_response(connection, id, serialize_query(result))
+                send_pull_report(
+                    connection,
+                    id,
+                    previous.as_deref(),
+                    &report.result_id,
+                    || report.to_lsp_diagnostics(),
+                )
             }
             Self::Push(uri) => rpc_telemetry::diagnostic_push(
                 connection,
@@ -176,6 +172,26 @@ impl Consumer {
             Self::Actions { .. } => "code_action",
         }
     }
+}
+
+fn send_pull_report(
+    connection: &Connection,
+    id: RequestId,
+    previous: Option<&str>,
+    result_id: &str,
+    items: impl FnOnce() -> Vec<Diagnostic>,
+) -> Result<()> {
+    let report = if previous == Some(result_id) {
+        DocumentDiagnosticReportKind::Unchanged(UnchangedDocumentDiagnosticReport {
+            result_id: result_id.to_owned(),
+        })
+    } else {
+        DocumentDiagnosticReportKind::Full(FullDocumentDiagnosticReport {
+            result_id: Some(result_id.to_owned()),
+            items: items(),
+        })
+    };
+    send_response(connection, id, serialize_query(report))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -945,6 +961,24 @@ impl Diagnostics {
                 Ok(waiting_for_graph.then(|| engine.workspace_load()))
             }
             Err(error) => {
+                // A client may re-pull after didClose. An unsaved draft now
+                // has no disk revision. Clear it without caching a snapshot.
+                // "missing" cannot collide with a snapshot's hexadecimal ID.
+                if let Consumer::Pull { id, previous } = consumer
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    && !engine.is_open(&path)
+                {
+                    send_pull_report(
+                        connection,
+                        id.clone(),
+                        previous.as_deref(),
+                        "missing",
+                        Vec::new,
+                    )?;
+                    return Ok(None);
+                }
                 subscriber
                     .consumer
                     .error(connection, internal_error(error))?;

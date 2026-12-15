@@ -11,6 +11,7 @@ use telemetry::PackageOutcome;
 pub(in crate::semantic) struct LivePackageKey {
     pub(in crate::semantic) graph: u64,
     pub(in crate::semantic) id: String,
+    pub(in crate::semantic) production: Option<Arc<str>>,
 }
 
 pub(in crate::semantic) struct PackageViewFile {
@@ -118,7 +119,6 @@ struct CapturedPackageView {
     index: Arc<PackageDeclIndex>,
     files: Vec<PackageViewFile>,
     directory: PathBuf,
-    name: String,
     overlay: bool,
 }
 
@@ -200,20 +200,20 @@ struct PackageChange {
 }
 
 impl PackageChange {
-    fn changes_selection(&self, directory: &Path, name: &str) -> bool {
+    fn changes_selection(&self, directory: &Path, id: &str, production: Option<&str>) -> bool {
         self.path.parent() == Some(directory)
             && match &self.selection {
                 SelectionChange::None => false,
                 SelectionChange::Directory => true,
-                SelectionChange::Drafts(names) => names
+                SelectionChange::Drafts(ids) => ids
                     .iter()
                     .flatten()
-                    .any(|changed| changed.as_ref() == name),
+                    .any(|changed| changed.as_ref() == id || Some(changed.as_ref()) == production),
             }
     }
 
     fn affects(&self, key: &PackageDeclKey) -> bool {
-        self.changes_selection(&key.directory, &key.name)
+        self.changes_selection(&key.directory, &key.id, Some(&key.private_name_owner))
             || key.files.iter().any(|(path, _)| *path == self.path)
     }
 }
@@ -259,12 +259,9 @@ impl ExactPackageIndexes {
             && let Some(directory) = change.path.parent()
             && let Some(entries) = self.directories.get(directory)
         {
-            keys.extend(
-                entries
-                    .iter()
-                    .filter_map(Weak::upgrade)
-                    .filter(|key| change.changes_selection(&key.directory, &key.name)),
-            );
+            keys.extend(entries.iter().filter_map(Weak::upgrade).filter(|key| {
+                change.changes_selection(&key.directory, &key.id, Some(&key.private_name_owner))
+            }));
         }
         keys
     }
@@ -368,15 +365,19 @@ impl PackageViews {
             affected.extend(views.iter().filter_map(|weak| {
                 let view = weak.upgrade()?;
                 change
-                    .changes_selection(&view.directory, &view.name)
+                    .changes_selection(
+                        &view.directory,
+                        &view.key.id,
+                        view.key.production.as_deref(),
+                    )
                     .then(|| weak.clone())
             }));
         }
         let live = self.revoke(affected);
         let exact = self.exact.remove(self.exact.affected(&change));
-        let captured = self.captured.retain(|_, view| {
+        let captured = self.captured.retain(|key, view| {
             !view.overlay
-                || (!change.changes_selection(&view.directory, &view.name)
+                || (!change.changes_selection(&view.directory, &key.id, key.production.as_deref())
                     && !view.files.iter().any(|file| file.key == change.path))
         });
         self.exact.note_change(self.epoch, change);
@@ -566,6 +567,7 @@ mod tests {
                 let live = LivePackageKey {
                     graph: 1,
                     id: package.id().to_owned(),
+                    production: None,
                 };
                 let (entered, blocked) = bounded(1);
                 let (resume, released) = bounded(1);
@@ -583,7 +585,7 @@ mod tests {
                             &draft,
                             Some(Some((2, 1))),
                             None,
-                            Some("sample"),
+                            Some(package.id()),
                             false,
                         ),
                         "overlay declaration" => cache.overlay_package_changed(
@@ -878,7 +880,6 @@ impl SharedDiskCache {
         epoch: u64,
         key: LivePackageKey,
         directory: PathBuf,
-        name: String,
         overlay: bool,
         files: Vec<PackageViewFile>,
         index: Arc<PackageDeclIndex>,
@@ -887,7 +888,6 @@ impl SharedDiskCache {
             + size_of::<CapturedPackageView>()
             + key.id.capacity()
             + directory.capacity()
-            + name.capacity()
             + files.capacity() * size_of::<PackageViewFile>()
             + files.iter().map(|file| file.key.capacity()).sum::<usize>();
         if bytes > PACKAGE_INDEX_ITEM_BYTES {
@@ -902,7 +902,6 @@ impl SharedDiskCache {
                         index,
                         files,
                         directory,
-                        name,
                         overlay,
                     }),
                     bytes,

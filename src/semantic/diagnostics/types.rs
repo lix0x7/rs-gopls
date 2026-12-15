@@ -9,6 +9,9 @@ use crate::semantic::resolver::{
 use crate::semantic::source::{function_at, import_path};
 use crate::symbols::{self, Container, OutlineKind, SymbolKind};
 
+mod operations;
+pub(super) use operations::Operations;
+
 type Ty<'w> = TypeIdentity<'w>;
 
 fn sdk_placeholder(ty: &Ty<'_>) -> bool {
@@ -19,8 +22,11 @@ fn sdk_placeholder(ty: &Ty<'_>) -> bool {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Shape {
     Bool,
-    Numeric,
+    Integer,
+    Float,
+    Complex,
     String,
+    Nil,
     Pointer,
     Struct,
     Array,
@@ -29,6 +35,12 @@ enum Shape {
     Channel,
     Function,
     Interface,
+}
+
+impl Shape {
+    fn numeric(self) -> bool {
+        matches!(self, Self::Integer | Self::Float | Self::Complex)
+    }
 }
 
 fn shape<'w>(resolver: &mut Resolver<'w, '_>, ty: &Ty<'w>) -> Result<Option<Shape>> {
@@ -56,7 +68,9 @@ fn shape<'w>(resolver: &mut Resolver<'w, '_>, ty: &Ty<'w>) -> Result<Option<Shap
                     "bool" => Shape::Bool,
                     "string" => Shape::String,
                     "any" | "error" | "comparable" => Shape::Interface,
-                    n if is_predeclared_type(n) => Shape::Numeric,
+                    "float32" | "float64" => Shape::Float,
+                    "complex64" | "complex128" => Shape::Complex,
+                    n if is_predeclared_type(n) => Shape::Integer,
                     _ => return Ok(None),
                 }
             }
@@ -83,7 +97,21 @@ impl<'s, 'w> Analysis<'s, 'w, '_> {
             self.resolver
                 .source_type_unscoped(self.package, self.source, node)
         } else {
-            self.resolver.source_type(self.package, self.source, node)
+            let mut ty = self.resolver.source_type(self.package, self.source, node)?;
+            // The resolver exposes a parameter's interface constraint for
+            // member lookup. It is not the value's concrete operand type.
+            let name = unparen(node);
+            if matches!(name.kind(), "type_identifier" | "identifier")
+                && self
+                    .locals
+                    .lookup(name, self.text(name))
+                    .is_some_and(|binding| {
+                        matches!(binding.kind, "type_parameter_declaration" | "type_elem")
+                    })
+            {
+                ty.type_parameter_name = Some(self.text(name).into());
+            }
+            Some(ty)
         }
     }
 
@@ -279,7 +307,7 @@ impl<'s, 'w> Analysis<'s, 'w, '_> {
                 .root_node()
                 .named_descendant_for_byte_range(initializer.start, initializer.end)
         {
-            return self.inferred_at(value, depth + 1);
+            return self.variable_type(value, depth + 1);
         }
         if let Some((file, _)) = self.resolver.indexes.find_dot_import(
             self.resolver.workspace,
@@ -372,7 +400,7 @@ impl<'s, 'w> Analysis<'s, 'w, '_> {
             return Ok(None);
         }
         let value = local.initializer.expect("inferred local initializer");
-        let mut ty = self.inferred_at(value, depth + 1)?;
+        let mut ty = self.variable_type(value, depth + 1)?;
         if let Some(ty) = &mut ty {
             ty.addressable = true;
         }
@@ -462,6 +490,8 @@ pub(super) fn requires_check(kind: &str, blank_value: bool) -> bool {
     matches!(
         kind,
         "call_expression"
+            | "binary_expression"
+            | "unary_expression"
             | "type_conversion_expression"
             | "return_statement"
             | "var_spec"
@@ -487,6 +517,7 @@ pub(super) fn check(
     returns: Option<&ReturnSlots<'_>>,
 ) -> Result<()> {
     match node.kind() {
+        "binary_expression" | "unary_expression" => analysis.check_operation(node)?,
         "call_expression" | "type_conversion_expression" => check_call(analysis, node)?,
         "return_statement" => {
             if let Some(returns) = returns {
@@ -507,8 +538,7 @@ pub(super) fn check(
                     .flatten()
             });
             if let Some(cond) = condition
-                && let Some(ty) = analysis.inferred(cond)?
-                && let Some(shape) = shape(&mut analysis.resolver, &ty)?
+                && let Some(shape) = analysis.condition_shape(cond)?
                 && !matches!(shape, Shape::Bool | Shape::Interface)
             {
                 analysis.error(
@@ -886,6 +916,20 @@ fn check_call(analysis: &mut Analysis<'_, '_, '_>, call: Node<'_>) -> Result<()>
                 analysis.text(callee)
             ),
         );
+    } else if let Call::Conversion = target {
+        if let [arg] = args.as_slice()
+            && matches!(
+                unparen(*arg).kind(),
+                "binary_expression" | "unary_expression"
+            )
+            && let Some(ty) = analysis.inferred(call)?
+        {
+            analysis.value_type(*arg, &ty)?;
+        }
+    } else if matches!(target, Call::Builtin("print" | "println" | "panic")) {
+        for value in args {
+            analysis.check_default(value)?;
+        }
     } else if let Call::Function(sig) = target {
         for (i, arg) in values.iter().enumerate() {
             let index = i.min(sig.parameters.len().saturating_sub(1));
@@ -988,9 +1032,6 @@ fn check_assignment(
 ) -> Result<()> {
     let kind = node.kind();
     let var = kind == "var_spec";
-    if kind == "assignment_statement" && token(node, "=").is_none() {
-        return Ok(());
-    }
     let Some(rhs) = node.child_by_field_name(if var { "value" } else { "right" }) else {
         return Ok(());
     };
@@ -1003,6 +1044,15 @@ fn check_assignment(
     };
     let annotation = node.child_by_field_name("type");
     let expressions = children(rhs);
+    if kind == "assignment_statement"
+        && let Some(operator) = node.child_by_field_name("operator")
+        && operator.kind() != "="
+    {
+        if let ([left], [right]) = (lhs.as_slice(), expressions.as_slice()) {
+            analysis.check_compound(*left, operator, *right)?;
+        }
+        return Ok(());
+    }
     let existing_binding = |analysis: &Analysis<'_, '_, '_>, name: Node<'_>| {
         !var && (kind == "assignment_statement" || {
             let spelling = analysis.text(name);
@@ -1017,15 +1067,18 @@ fn check_assignment(
         })
     };
     if var && annotation.is_none() && !expressions.iter().any(|v| unparen(*v).kind() == "nil") {
+        for value in expressions {
+            analysis.check_default(value)?;
+        }
         return Ok(());
     }
-    // Without a destination type, this check can only reject a bare nil.
-    // A call on the right is still checked when the walk visits the call.
+    // New variables supply only a default type. Calls are checked by the walk.
     if kind == "short_var_declaration"
         && let ([name], [value]) = (lhs.as_slice(), expressions.as_slice())
         && unparen(*value).kind() != "nil"
         && !existing_binding(analysis, *name)
     {
+        analysis.check_default(*value)?;
         return Ok(());
     }
     let Some(values) = supplied(analysis, &expressions)? else {
@@ -1054,6 +1107,8 @@ fn check_assignment(
         };
         if let Some(expected) = expected {
             value.check(analysis, &expected)?;
+        } else if annotation.is_none() && (!existing || analysis.text(name) == "_") {
+            analysis.check_default(value.node())?;
         }
     }
     Ok(())
@@ -1064,12 +1119,9 @@ fn check_value<'w>(
     expected: &Ty<'w>,
     value: Node<'_>,
 ) -> Result<()> {
-    let Some(actual) = analysis.inferred(value)? else {
+    let Some((actual, untyped)) = analysis.value_type(value, expected)? else {
         return Ok(());
     };
-    let untyped = untyped_default(value).is_some()
-        && (!matches!(unparen(value).kind(), "true" | "false")
-            || analysis.universe(unparen(value)));
     check_types(analysis, expected, &actual, value, untyped)
 }
 
@@ -1115,7 +1167,7 @@ fn check_types<'w>(
             );
         }
     } else if right != Shape::Interface {
-        if left != right
+        if (left != right && !(untyped && left.numeric() && right.numeric()))
             || (!untyped && distinct_types(&mut analysis.resolver, expected, actual, 0)?)
         {
             analysis.error(

@@ -219,21 +219,13 @@ fn semantic_inputs(
         (directory, name).hash(&mut inputs);
         dependencies
             .draft_groups
-            .entry(directory.to_owned())
-            .or_default()
-            .insert(name.to_owned());
+            .extend(package.draft_owners().cloned());
         package.private_name_owner().hash(&mut inputs);
         package.test_of().hash(&mut inputs);
         package.load_error.hash(&mut inputs);
 
         let mut imports: BTreeSet<_> = graph.diagnostic_import_paths(package).collect();
-        for file in graph.package_files(package).chain(
-            drafts
-                .get(&package.directory_and_name())
-                .into_iter()
-                .flatten()
-                .map(|path| path.as_path()),
-        ) {
+        for file in drafts.sources(graph, package).iter() {
             let key = path_key(file);
             key.hash(&mut inputs);
             if let Some(overlay) = snapshot.docs().get(&key) {

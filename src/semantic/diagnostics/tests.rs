@@ -11,6 +11,8 @@ use crate::workspace::path_key;
 use DiagnosticCode::*;
 
 mod caches;
+mod drafts;
+mod operations;
 
 fn analyze_file(engine: &mut Engine, path: &Path) -> DiagnosticReport {
     let mut snapshot = engine.snapshot();

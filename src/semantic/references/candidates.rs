@@ -24,12 +24,11 @@ pub(super) struct CandidateInput {
     scopes: Vec<ReferenceScope>,
 }
 
-type DraftGroup = (PathBuf, String);
-
 #[derive(Default)]
 pub(super) struct OverlayTopology {
     importers: HashMap<String, Vec<String>>,
-    drafts: HashMap<DraftGroup, Vec<PathBuf>>,
+    drafts: HashMap<Arc<str>, Vec<PathBuf>>,
+    test_views: HashMap<Arc<str>, HashSet<Arc<str>>>,
 }
 
 #[derive(Clone)]
@@ -42,7 +41,7 @@ pub(super) struct CandidateList {
 #[derive(Default)]
 struct CandidateDependencies {
     importer_targets: HashSet<String>,
-    draft_groups: HashSet<DraftGroup>,
+    draft_groups: HashSet<Arc<str>>,
 }
 
 impl OverlayTopology {
@@ -60,9 +59,16 @@ impl OverlayTopology {
             {
                 topology
                     .drafts
-                    .entry(draft_group(from))
+                    .entry(from.shared_id().clone())
                     .or_default()
                     .push(source.path.clone());
+                if let Some(base) = from.draft_test_base() {
+                    topology
+                        .test_views
+                        .entry(base.clone())
+                        .or_default()
+                        .insert(from.shared_id().clone());
+                }
                 from
             } else {
                 continue;
@@ -107,17 +113,11 @@ impl CandidateList {
             .importer_targets
             .iter()
             .all(|target| previous.importers.get(target) == next.importers.get(target))
-            && self
-                .dependencies
-                .draft_groups
-                .iter()
-                .all(|group| previous.drafts.get(group) == next.drafts.get(group))
+            && self.dependencies.draft_groups.iter().all(|group| {
+                previous.drafts.get(group) == next.drafts.get(group)
+                    && previous.test_views.get(group) == next.test_views.get(group)
+            })
     }
-}
-
-fn draft_group(package: &Package) -> DraftGroup {
-    let (directory, name) = package.directory_and_name();
-    (directory.to_owned(), name.to_owned())
 }
 
 impl CandidateInput {
@@ -161,11 +161,12 @@ impl CandidateInput {
         let group = self.scopes.iter().find_map(|scope| scope.group);
         let mut candidates = BTreeMap::new();
         for view in packages.into_values() {
-            let draft = draft_group(view);
+            // Each path is verified with its own owner. A regular draft that
+            // is also visible to internal tests is still a production file.
             let extra = self
                 .overlays
                 .drafts
-                .get(&draft)
+                .get(view.id())
                 .into_iter()
                 .flatten()
                 .map(PathBuf::as_path);
@@ -189,7 +190,7 @@ impl CandidateInput {
                     })
                     .or_insert((path, package));
             }
-            dependencies.draft_groups.insert(draft);
+            dependencies.draft_groups.insert(view.shared_id().clone());
         }
         let mut files = Vec::with_capacity(candidates.len());
         for (key, (path, package)) in candidates {
@@ -231,6 +232,21 @@ impl CandidateInput {
             for package in std::iter::once(owner).chain(workspace.same_package_variants(owner)) {
                 if in_group(package) && seen.insert(package.id()) {
                     queue.push(package);
+                    // A first test has no installed sibling or reverse edge.
+                    for id in self
+                        .overlays
+                        .test_views
+                        .get(package.id())
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(test) = workspace.package(id)
+                            && in_group(test)
+                            && seen.insert(test.id())
+                        {
+                            queue.push(test);
+                        }
+                    }
                 }
             }
         }

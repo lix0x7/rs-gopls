@@ -102,6 +102,7 @@ pub(super) fn analyze(
                 .filter(|group| graph.package_in_group(package, *group))
                 .unwrap_or_else(|| package.group_id()),
             resolver: snapshot.diagnostic_resolver(graph, cancelled),
+            operations: Default::default(),
             locals: declarations::Locals::default(),
             imports: timed(stages, Stage::Imports, || {
                 imports::Bindings::new(source, graph, package)
@@ -204,6 +205,7 @@ pub(super) fn analyze_stage1(
             package,
             group_id: package.group_id(),
             resolver: snapshot.diagnostic_resolver(view.graph, cancelled),
+            operations: Default::default(),
             locals: declarations::Locals::default(),
             imports: timed(stages, Stage::Imports, || {
                 imports::Bindings::new(source, view.graph, package)
@@ -253,6 +255,7 @@ struct Analysis<'s, 'w, 'i> {
     package: &'w Package,
     group_id: usize,
     resolver: Resolver<'w, 'i>,
+    operations: types::Operations<'w>,
     locals: declarations::Locals<'s>,
     imports: imports::Bindings<'w>,
     items: Vec<PendingItem>,

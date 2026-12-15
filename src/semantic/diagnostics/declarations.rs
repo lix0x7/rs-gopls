@@ -443,13 +443,7 @@ pub(super) fn stage1_summaries(
     let current_key = path_key(document.path());
     let drafts = draft_files(view.graph, snapshot.docs(), snapshot.new_documents());
     let mut summaries = vec![current.editor_names.clone()];
-    for path in view.graph.package_files(package).chain(
-        drafts
-            .get(&package.directory_and_name())
-            .into_iter()
-            .flatten()
-            .map(|path| path.as_path()),
-    ) {
+    for path in drafts.sources(view.graph, package).iter() {
         checkpoint(cancelled)?;
         let key = path_key(path);
         if key == current_key {

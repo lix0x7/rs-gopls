@@ -560,7 +560,43 @@ impl NavigationText {
     }
 }
 
-pub(super) type DraftFiles<'a> = HashMap<(&'a Path, &'a str), Vec<&'a PathBuf>>;
+#[derive(Default)]
+pub(super) struct DraftFiles<'a>(HashMap<&'a str, Vec<&'a PathBuf>>);
+
+impl<'a> DraftFiles<'a> {
+    pub(super) fn owned_by(&self, id: &str) -> Option<&[&'a PathBuf]> {
+        self.0.get(id).map(Vec::as_slice)
+    }
+
+    pub(super) fn paths(&self) -> impl Iterator<Item = &'a PathBuf> + '_ {
+        self.0.values().flatten().copied()
+    }
+
+    pub(super) fn for_package<'p>(
+        &'p self,
+        package: &'p Package,
+    ) -> impl Iterator<Item = &'a PathBuf> + 'p {
+        package
+            .draft_owners()
+            .filter_map(|id| self.owned_by(id))
+            .flatten()
+            .copied()
+    }
+
+    pub(super) fn sources<'p>(
+        &self,
+        graph: &'p Workspace,
+        package: &'p Package,
+    ) -> PackageSources<'p>
+    where
+        'a: 'p,
+    {
+        PackageSources {
+            disk: graph.package_files(package),
+            drafts: self.for_package(package).collect(),
+        }
+    }
+}
 
 pub(super) struct PackageSources<'a> {
     disk: PackageFiles<'a>,
@@ -609,19 +645,20 @@ pub(super) fn draft_files<'a>(
     documents: &'a HashMap<PathBuf, IndexedSource>,
     new_documents: &HashSet<PathBuf>,
 ) -> DraftFiles<'a> {
-    let mut drafts = DraftFiles::new();
+    let mut drafts = DraftFiles::default();
     for path in new_documents {
         if let Some(document) = documents.get(path)
             && workspace.package_of_file(&document.path).is_none()
             && let Some(package) = draft_package(workspace, document)
         {
             drafts
-                .entry(package.directory_and_name())
+                .0
+                .entry(package.id())
                 .or_default()
                 .push(&document.path);
         }
     }
-    for files in drafts.values_mut() {
+    for files in drafts.0.values_mut() {
         files.sort_unstable();
     }
     drafts
@@ -629,50 +666,62 @@ pub(super) fn draft_files<'a>(
 
 pub(super) fn draft_package<'w>(workspace: &'w Workspace, source: &Source) -> Option<&'w Package> {
     let name = source.path.file_stem()?.to_str()?;
-    let parts = name.split_once('_').map(|(_, suffixes)| suffixes);
+    // go/build strips the final test segment before matching platform
+    // suffixes. The last segment covers both GOARCH and GOOS_GOARCH.
+    let test_stem = name.strip_suffix("_test");
+    let suffix = test_stem.unwrap_or(name).rsplit_once('_');
     if name.starts_with(['_', '.'])
-        || name.ends_with("_test")
-        || parts.is_some_and(|suffixes| {
-            suffixes.rsplit('_').next().is_some_and(|part| {
-                matches!(
-                    part,
-                    "aix"
-                        | "android"
-                        | "darwin"
-                        | "dragonfly"
-                        | "freebsd"
-                        | "hurd"
-                        | "illumos"
-                        | "ios"
-                        | "js"
-                        | "linux"
-                        | "netbsd"
-                        | "openbsd"
-                        | "plan9"
-                        | "solaris"
-                        | "wasip1"
-                        | "windows"
-                        | "zos"
-                        | "386"
-                        | "amd64"
-                        | "amd64p32"
-                        | "arm"
-                        | "arm64"
-                        | "loong64"
-                        | "mips"
-                        | "mipsle"
-                        | "mips64"
-                        | "mips64le"
-                        | "ppc64"
-                        | "ppc64le"
-                        | "riscv64"
-                        | "s390x"
-                        | "sparc64"
-                        | "wasm"
-                )
-            })
+        || suffix.is_some_and(|(_, part)| {
+            matches!(
+                part,
+                "aix"
+                    | "android"
+                    | "darwin"
+                    | "dragonfly"
+                    | "freebsd"
+                    | "hurd"
+                    | "illumos"
+                    | "ios"
+                    | "js"
+                    | "linux"
+                    | "nacl"
+                    | "netbsd"
+                    | "openbsd"
+                    | "plan9"
+                    | "solaris"
+                    | "wasip1"
+                    | "windows"
+                    | "zos"
+                    | "386"
+                    | "amd64"
+                    | "amd64p32"
+                    | "arm"
+                    | "armbe"
+                    | "arm64"
+                    | "arm64be"
+                    | "loong64"
+                    | "mips"
+                    | "mipsle"
+                    | "mips64"
+                    | "mips64le"
+                    | "mips64p32"
+                    | "mips64p32le"
+                    | "ppc"
+                    | "ppc64"
+                    | "ppc64le"
+                    | "riscv"
+                    | "riscv64"
+                    | "s390"
+                    | "s390x"
+                    | "sparc"
+                    | "sparc64"
+                    | "wasm"
+            )
         })
-        || source.imports.iter().any(|import| import.path == "C")
+        || source
+            .diagnostic_imports
+            .iter()
+            .any(|import| import.path.as_deref().or(import.decoded_path.as_deref()) == Some("C"))
     {
         return None;
     }
@@ -680,7 +729,11 @@ pub(super) fn draft_package<'w>(workspace: &'w Workspace, source: &Source) -> Op
     for node in source.tree.root_node().named_children(&mut cursor) {
         if node.kind() == "package_clause" {
             let name = node.named_child(0)?;
-            return workspace.package_of_draft(&source.path, node_text(name, &source.text));
+            return workspace.package_of_draft(
+                &source.path,
+                node_text(name, &source.text),
+                test_stem.is_some(),
+            );
         }
         if node.kind() == "comment"
             && node_text(node, &source.text)
@@ -2503,14 +2556,7 @@ impl<'a> IndexReader<'a> {
         'a: 'p,
     {
         self.observe_completion_package(package);
-        PackageSources {
-            disk: self.workspace.package_files(package),
-            drafts: self
-                .drafts
-                .get(&package.directory_and_name())
-                .cloned()
-                .unwrap_or_default(),
-        }
+        self.drafts.sources(self.workspace, package)
     }
 
     pub(super) fn prepare_package_index(
@@ -2622,9 +2668,8 @@ impl<'a> IndexReader<'a> {
         if !self.shared_disk.stub_active() {
             return None;
         }
-        let directory_and_name = package.directory_and_name();
-        let (directory, _) = directory_and_name;
-        if self.drafts.contains_key(&directory_and_name)
+        let (directory, _) = package.directory_and_name();
+        if self.drafts.for_package(package).next().is_some()
             || self
                 .pending_documents
                 .is_some_and(|pending| pending.keys().any(|path| path.parent() == Some(directory)))
@@ -2889,7 +2934,6 @@ impl<'a> IndexReader<'a> {
                 epoch,
                 key,
                 package.directory_and_name().0.to_owned(),
-                package.name().to_owned(),
                 overlay,
                 files,
                 index.clone(),
@@ -3087,6 +3131,7 @@ impl<'a> IndexReader<'a> {
         .then(|| LivePackageKey {
             graph: view.graph,
             id: package.id().to_owned(),
+            production: package.ordinary_draft_owner().cloned(),
         })
     }
 
