@@ -1505,8 +1505,7 @@ impl Search {
                 let drafts = entry
                     .package_id
                     .as_deref()
-                    .and_then(|id| resolver.workspace.package(id))
-                    .and_then(|package| resolver.indexes.drafts.get(&package.directory_and_name()));
+                    .and_then(|id| resolver.indexes.drafts.owned_by(id));
                 let sdk = entry.package_id.is_none()
                     || cache
                         .sdk

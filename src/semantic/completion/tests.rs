@@ -762,6 +762,56 @@ fn unqualified_completion_obeys_shadowing_named_results_and_generic_scope() {
 }
 
 #[test]
+fn first_test_drafts_complete_in_their_own_package_scopes() {
+    let project = TestProject::new();
+    let production = project.write("sample.go", "package sample\nvar private, Exported int\n");
+    let mut engine = Engine::new(project.root.clone());
+    install(&mut engine, project.workspace(&["sample.go"], true), false);
+    for (file, text) in [
+        ("ordinary.go", "package sample\nvar Ordinary int\n"),
+        ("inside_test.go", "package sample\nvar Internal int\n"),
+        ("outside_test.go", "package sample_test\nvar External int\n"),
+    ] {
+        engine
+            .open(project.root.join(file), text.into(), 1)
+            .unwrap();
+    }
+    assert_labels(
+        &complete(
+            &mut engine,
+            &production,
+            "package sample\nvar private, Exported int\nfunc f() { _ = ¦ }",
+        ),
+        &["private", "Exported", "Ordinary"],
+        &["Internal", "External"],
+    );
+    let path = project.root.join("new_test.go");
+    assert_labels(
+        &complete(&mut engine, &path, "package sample\nfunc f() { _ = ¦ }"),
+        &["private", "Exported", "Ordinary", "Internal"],
+        &["External"],
+    );
+    assert_labels(
+        &complete(
+            &mut engine,
+            &path,
+            "package sample_test\nfunc f() { _ = ¦ }",
+        ),
+        &["External"],
+        &["private", "Exported", "Ordinary", "Internal"],
+    );
+    assert_labels(
+        &complete(
+            &mut engine,
+            &path,
+            "package sample_test\nimport \"example.test/sample\"\nfunc f() { _ = sample.¦ }",
+        ),
+        &["Exported", "Ordinary"],
+        &["private", "Internal", "External"],
+    );
+}
+
+#[test]
 fn ordinary_in_package_tests_and_external_tests_have_distinct_package_scopes() {
     let project = TestProject::new();
     let normal = project.write("normal.go", "package p\nvar Production int\n");

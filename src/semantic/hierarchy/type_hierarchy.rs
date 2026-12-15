@@ -342,11 +342,10 @@ impl EmbeddingSearch {
     ) -> Result<Vec<PathBuf>> {
         let workspace = relations.resolver.workspace;
         let mut files = workspace.project_symbol_files();
-        for ((directory, _), paths) in &relations.resolver.indexes.drafts {
-            if workspace.contains_project_path(directory) {
-                for path in paths {
-                    files.insert(path_key(path), (*path).clone());
-                }
+        for path in relations.resolver.indexes.drafts.paths() {
+            let key = path_key(path);
+            if workspace.contains_project_path(&key) {
+                files.insert(key, path.clone());
             }
         }
         let (path, range) = &self.target.identity;

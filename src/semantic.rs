@@ -472,8 +472,8 @@ impl Engine {
             } else {
                 self.state.package_overlay_changed(
                     &key,
-                    previous_draft.as_ref(),
-                    self.state.diagnostic_draft(&key).as_ref(),
+                    previous_draft.as_deref(),
+                    self.state.diagnostic_draft(&key).as_deref(),
                 );
             }
             self.schedule_open_parse()?;
@@ -1363,7 +1363,7 @@ impl EngineState {
         }
     }
 
-    fn diagnostic_draft(&self, key: &Path) -> Option<(PathBuf, String)> {
+    fn diagnostic_draft(&self, key: &Path) -> Option<Arc<str>> {
         if !self.new_documents.contains(key) {
             return None;
         }
@@ -1372,38 +1372,39 @@ impl EngineState {
         if workspace.package_of_file(&source.path).is_some() {
             return None;
         }
-        let (directory, name) = index::draft_package(workspace, source)?.directory_and_name();
-        Some((directory.to_owned(), name.to_owned()))
+        Some(index::draft_package(workspace, source)?.shared_id().clone())
     }
 
-    fn declarations_changed(&mut self, key: &Path, previous_draft: Option<(PathBuf, String)>) {
+    fn declarations_changed(&mut self, key: &Path, previous_draft: Option<Arc<str>>) {
         self.declaration_generation += 1;
         if let Some(source) = self.documents.get_mut(key) {
             source.declaration_revision = self.declaration_generation;
         }
         let draft = self.diagnostic_draft(key);
-        self.package_overlay_changed(key, previous_draft.as_ref(), draft.as_ref());
+        self.package_overlay_changed(key, previous_draft.as_deref(), draft.as_deref());
         self.diagnostic_keys.get_mut().invalidate_file(
             key,
-            [previous_draft.as_ref(), draft.as_ref()]
+            [previous_draft.as_deref(), draft.as_deref()]
                 .into_iter()
-                .flatten()
-                .map(|(directory, name)| (directory.as_path(), name.as_str())),
+                .flatten(),
         );
     }
 
     fn package_overlay_changed(
         &self,
         key: &Path,
-        previous_draft: Option<&(PathBuf, String)>,
-        draft: Option<&(PathBuf, String)>,
+        previous_draft: Option<&str>,
+        draft: Option<&str>,
     ) {
         let revision = self
             .documents
             .get(key)
             .map(|source| Some((source.open_generation, source.declaration_revision)));
         let pending = self.pending_documents.contains_key(key);
+        // A pending test draft cannot change production selection. Retire its
+        // previous variant now and the new variant when parsing finishes.
         let pending_selection = pending
+            && !source::is_test_source(key)
             && self
                 .workspace
                 .as_ref()
@@ -1411,8 +1412,8 @@ impl EngineState {
         self.shared_disk.overlay_package_changed(
             key,
             revision.or(pending.then_some(None)),
-            previous_draft.map(|(_, name)| name.as_str()),
-            draft.map(|(_, name)| name.as_str()),
+            previous_draft,
+            draft,
             pending_selection,
         );
     }
