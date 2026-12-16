@@ -90,6 +90,203 @@ def check_completion_unsaved_edits_and_incremental_typing(server, root, timeout)
             raise RuntimeError(f"completion changed the disk source {path}")
 
 
+def check_completion_incomplete_control_header(server, root, timeout):
+    write(root / "go.mod", "module example.test/controlheader\n\ngo 1.24\n")
+    header = (
+        'package sample\n\nimport "flag"\n\n'
+        'type State struct {\n    Index bool\n    Inputs []int\n}\n\n'
+        'func (State) Inspect() bool { return true }\n'
+        'func mk() State { return State{} }\n'
+        'func F[T any]() bool { return true }\n\n'
+        'func use(s State, v any) {\n    '
+    )
+    overlay_header = header
+    header = header.replace('import "flag"', 'import ("flag"; "cmp"; "slices"; "sync/atomic")')
+    header = header.replace("func use(", "func use(h Holder, ")
+    disk = header + "_ = flag.Int\n    _ = cmp.Or[int]\n    _ = slices.Clone[[]int]\n    _ = atomic.Pointer[int]{}\n}\n"
+    path = write(root / "sample.go", disk)
+    functions = {"Int": 3, "IntVar": 3}
+    members = {"Index": 5, "Inputs": 5, "Inspect": 2}
+    types = {"Flag": 22, "FlagSet": 22}
+    values = (*functions, "CommandLine")
+    sibling = (
+        'package sample\nimport "flag"\nvar m map[*flag.FlagSet]func() bool\n'
+        'type Dict = map[*flag.FlagSet]func() bool\n'
+        'type Holder struct { Call Dict; Bool map[*flag.FlagSet]bool }\n'
+        'func (h Holder) Table() Dict { return h.Call }\n'
+    )
+    other = write(root / "other.go", sibling)
+
+    def change(start, end, replacement):
+        nonlocal version, text
+        version += 1
+        client.change_document_range(path, version, position_at(text, start),
+                                     position_at(text, end), replacement)
+        text = text[:start] + replacement + text[end:]
+
+    def check(start, prefix, expected, *, trigger=None, word=None, forbidden=()):
+        def point(offset):
+            pos = position_at(text, offset)
+            return pos["line"], pos["character"]
+
+        end = start + len(prefix if word is None else word)
+        caret = point(start + len(prefix))
+        results = complete(client, path, caret, trigger)
+        if any(entry["label"] in forbidden for entry in results):
+            raise RuntimeError(f"unexpected completion at {text[start:]!r}: {forbidden!r}")
+        for label, kind in expected.items():
+            entry = expect_item(results, label)
+            if entry.get("kind") != kind:
+                raise RuntimeError(f"wrong kind for {label!r}: {entry!r}")
+            call = kind in (2, 3) and not text[end:].startswith("(")
+            snippet = ("($1)$0" if kind == 3 else "()$0") if call else ""
+            expect_edit(entry, text, caret, label + snippet, (*point(start), *point(end)))
+            resolved = client.request(RESOLVE, **entry)
+            if resolved.get("textEdit") != entry["textEdit"] or resolved.get("additionalTextEdits"):
+                raise RuntimeError(f"resolve changed the member edit: {entry!r} -> {resolved!r}")
+            accepted = text[:start] + label + ("()" if call else "") + text[end:]
+            for item in (entry, resolved):
+                actual = apply_completion(DocumentText(text), caret, item)
+                if actual != accepted:
+                    raise RuntimeError(f"expected {accepted!r}, got {actual!r}")
+        return results
+
+    with completion_session(server, root, timeout) as (client, capabilities):
+        expect_provider(capabilities)
+        client.open_document(path, disk)
+        warm_package_graph(client)
+        version, text = 1, disk
+
+        for head in ("if", "if true {} else if", "switch", "for"):
+            for receiver, expected in (("flag", functions), ("s", members)):
+                change(len(header), len(text), f"{head} {receiver}\n}}\n")
+                offset = text.index("\n", len(header))
+                start = offset + 1
+                for char, prefix in ((".", ""), ("I", "I"), ("n", "In")):
+                    change(offset, offset, char)
+                    offset += 1
+                    if char == ".":
+                        check(start, prefix, expected, trigger=".")
+                    check(start, prefix, expected)
+                change(offset, offset, " {")
+                check(start, "In", expected)
+                change(offset, offset + 2, "")
+                check(start, "In", expected)
+                change(offset, offset, "\r\n")
+                check(start, "In", expected)
+                change(offset + 2, offset + 2, "    next := mk()")
+                check(start, "In", expected)
+
+        for left, word, right, expected, forbidden in (
+            ("if x := flag.", "In", " { println(1) }", functions, ()),
+            ("switch x := flag.", "In", " {}", functions, ()),
+            ("for x := mk(); x.", "In", " // keep", members, ()),
+            ("if flag := mk(); flag.", "In", "", members, functions),
+            ("for _, s := range s.", "In", "", members, ()),
+            ("/*🙂*/ if s.", "Index", " // keep\r\n    println(s.Index)", members, ()),
+            ("/*🙂*/ if flag.", "Int", "()", functions, ()),
+            ("if new(flag.", "", ")", types, values),
+            ("if make(flag.", "", ")", types, values),
+            ("if m[flag.", "Com", "]()", {"CommandLine": 6}, ()),
+            ("if make := func(any) bool { return true }; make(flag.", "In", ")", functions, ()),
+            ("new := func(any) bool { return true }; if !new(flag.", "In", ") {}", functions, ()),
+            ("if !flag.", "In", "", functions, ()),
+            ("if a && flag.", "In", "", functions, ()),
+            ("if a || flag.", "In", "", functions, ()),
+            ("if (flag.", "In", "", functions, ()),
+            ("if (flag.", "In", ")", functions, ()),
+            ("if a &&\n    flag.", "In", "", functions, ()),
+            ('if "if" != "" && flag.', "In", "", functions, ()),
+            ("if x := mk(); !x.", "In", "", members, ()),
+            ("if x := mk(); x.", "In", " == true", members, ()),
+            ("for i := 0; i < flag.", "In", "", functions, ()),
+            ("for i := 0; i < 10; flag.", "In", "", functions, ()),
+            ("for ; flag.", "In", "", functions, ()),
+            ("if flag.", "In", " /* keep\n*/ next := mk()", functions, ()),
+            ("if x := mk(); x.", "In", "\n(println)(1)", members, ()),
+            ("switch x := flag.", "In", " { println(1); default: }", functions, ()),
+            ("switch x := flag.", "In", " { println(1); case true: }", functions, ()),
+            ("x := mk(); switch x := x.", "Inspect", "() { println(1) }", {"Inspect": 2}, ()),
+        ):
+            change(len(header), len(text), left + word + right + "\n}\n")
+            prefix = word if word == "Com" else word[:2]
+            check(len(header) + len(left), prefix, expected, word=word, forbidden=forbidden)
+
+        def paired(left, prefix, right, expected, forbidden=(), following=""):
+            for block in ("", " {}"):
+                change(len(header), len(text), left + prefix + right + block + following + "\n}\n")
+                check(len(header) + len(left), prefix, expected, forbidden=forbidden)
+
+        for operand, call in (("h.Bool", ""), ("h.Call", "()"), ("h.Table()", "()"),
+                              ("(h.Call)", "()"), ("(h.Table())", "()")):
+            paired(f"if {operand}[flag.", "Com", f"]{call}", {"CommandLine": 6})
+        for left, right, following in (
+            ("flag.", " == true", "\nnext := mk()"),
+            ("flag.", " == true", "\nprintln(1)"),
+            ("flag.", " == true", " // keep\r\nnext := mk()"),
+            ("len(flag.", ") > 0", ""),
+            ("len(flag.", ") > 0", "\nprintln(1)"),
+        ):
+            paired("if flag := mk(); " + left, "In", right, members, values, following)
+        for outer, following in (("switch { case true:", "case false:"),
+                                 ("select { case <-ch:", "case <-ch:")):
+            for clause in ("default:", following):
+                paired(outer + " if x := mk(); x.", "In", "", members, values, "\n" + clause + " }")
+
+        def generic(left, right):
+            change(len(header), len(text), left + right + "\n}\n")
+            start = len(header) + len(left)
+            initial = check(start, "", types, trigger=".", forbidden=values)
+            change(start, start, "In")
+            narrowed = check(start, "In", {"ErrorHandling": 7}, forbidden=values)
+            for results in (initial, narrowed):
+                if any(entry.get("kind") not in (7, 8, 22) for entry in results):
+                    raise RuntimeError(f"non-type generic argument for {left!r}: {results!r}")
+
+        generic("if F[flag.", "]")
+        for head in ("if F", "if !F", "if true && F", "if cmp.Or", "switch cmp.Or",
+                     "if slices.Clone", "if atomic.Pointer", "if (cmp.Or)"):
+            for block in ("", " {}"):
+                generic(head + "[flag.", "]()" + block)
+
+        client.close_document(path)
+        text = header + "if flag.\n}\n"
+        client.open_document(path, text)
+        check(len(header) + len("if flag."), "", functions, trigger=".")
+        client.close_document(path)
+    if path.read_bytes() != disk.encode("utf-8"):
+        raise RuntimeError(f"completion changed the disk source {path}")
+    if other.read_bytes() != sibling.encode("utf-8"):
+        raise RuntimeError(f"completion changed the disk source {other}")
+
+    # Start a fresh package graph with no flag dependency on disk.
+    overlay = root / "overlay"
+    header = overlay_header
+    write(overlay / "go.mod", "module example.test/overlay\n\ngo 1.24\n")
+    disk = header.replace('import "flag"\n\n', "") + "}\n"
+    path = write(overlay / "sample.go", disk)
+    with completion_session(server, overlay, timeout) as (client, capabilities):
+        expect_provider(capabilities)
+        client.open_document(path, disk)
+        warm_package_graph(client)
+        version, text = 1, disk
+        offset = len("package sample\n\n")
+        change(offset, offset, 'import "flag"\n\n')
+        for head in ("switch flag", "switch x := mk(); flag"):
+            change(len(header), len(text), head + "\n}\n")
+            offset = len(header) + len(head)
+            start = offset + 1
+            for char, prefix in ((".", ""), ("I", "I"), ("n", "In")):
+                change(offset, offset, char)
+                offset += 1
+                if char == ".":
+                    check(start, prefix, functions, trigger=".", forbidden=("(type)",))
+                check(start, prefix, functions, forbidden=("(type)",))
+        client.close_document(path)
+    if path.read_bytes() != disk.encode("utf-8"):
+        raise RuntimeError(f"completion changed the disk source {path}")
+
+
 def widget_project(root):
     setup_module(root)
     write(root / "widgets/widgets.go", "package widgets\n\n// BuildWidget creates a **widget**.\n"
@@ -272,6 +469,7 @@ def check_completion_cancellation_and_stale_tasks(server, root, timeout):
 
 
 CASES = (
+    ("completion_incomplete_control_header", check_completion_incomplete_control_header),
     ("completion_unsaved_edits_and_incremental_typing", check_completion_unsaved_edits_and_incremental_typing),
     ("completion_capability_negotiation", check_completion_capability_negotiation),
     ("completion_resolve_and_stale_protection", check_completion_resolve_and_stale_protection),

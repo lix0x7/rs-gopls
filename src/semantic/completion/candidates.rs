@@ -24,8 +24,8 @@ use crate::telemetry::{ExpectedWeightPhase, expected_weight_phase};
 use crate::workspace::{Package, is_symbol_source, path_key};
 
 use super::cursor::{
-    Expression, LabelKind, LiteralMode, Probe, Site, ancestors, identifier_char, identifier_start,
-    is_function, is_keyword,
+    Expression, LabelKind, LiteralMode, Probe, SelectorArgument, Site, ancestors, identifier_char,
+    identifier_start, is_function, is_keyword, selector_argument,
 };
 use super::expected::{Expected, argument_or_result, is_interface, literal_type};
 use super::imports::{FileImport, Selection, SymbolSearch, assumed_package_name, package_weight};
@@ -568,6 +568,71 @@ impl Collector<'_> {
         Ok(())
     }
 
+    // Go parses both F[T]() and m[key]() without knowing the declaration
+    // of F or m. Reuse this collection's bindings before consulting the
+    // document overlay and then the rest of the package.
+    fn selector_types_only<'w>(
+        &self,
+        resolver: &mut Resolver<'w, '_>,
+        package: &'w Package,
+        fallback: bool,
+    ) -> Result<bool> {
+        let Some(argument) = selector_argument(self.anchor, &self.source.text) else {
+            return Ok(fallback);
+        };
+        let (operand, builtin) = match argument {
+            SelectorArgument::Bracket(node) => (node, false),
+            SelectorArgument::Builtin(node) => (node, true),
+        };
+        if !matches!(operand.kind(), "identifier" | "type_identifier") {
+            // Package selectors, fields and call results all use the same
+            // resolver as ordinary expressions, including aliases and
+            // parentheses. An unresolved operand leaves the grammar in charge.
+            let Some(ty) = resolver.infer_type(package, self.source, operand, 0, 0)? else {
+                return Ok(fallback);
+            };
+            if ty.type_expression {
+                if let TypeKind::Named { name, arguments } = &ty.kind
+                    && arguments.is_empty()
+                    && resolver
+                        .type_info(ty.package, name)?
+                        .is_some_and(|(_, info)| !info.parameters.is_empty())
+                {
+                    return Ok(true);
+                }
+            } else if let TypeKind::Function { signature, .. } = &ty.kind {
+                if !signature.type_parameters.is_empty() {
+                    return Ok(true);
+                }
+            } else if resolver.indexed_element(ty)?.is_some() {
+                return Ok(false);
+            }
+            return Ok(fallback);
+        }
+        let name = node_text(operand, &self.source.text);
+        for binding in &self.bindings {
+            check_optional_cancelled(self.cancelled)?;
+            if binding.name == name {
+                return Ok(!builtin && is_type_binding(binding));
+            }
+        }
+        let resolved;
+        let symbol = if let Some(local) = self.document.declarations().declaration(name) {
+            Some(local)
+        } else {
+            resolved = resolver.find_symbol(package, name, None)?;
+            resolved.as_ref().map(|s| &s.symbol)
+        };
+        Ok(match symbol.map(|s| &s.kind) {
+            Some(SymbolKind::Value(_) | SymbolKind::InferredValue { .. }) => false,
+            Some(_) if builtin => false,
+            Some(SymbolKind::Function(sig)) if !sig.type_parameters.is_empty() => true,
+            Some(SymbolKind::Type) => true,
+            None if builtin => true,
+            _ => fallback,
+        })
+    }
+
     fn selector<'w>(
         &mut self,
         resolver: &mut Resolver<'w, '_>,
@@ -578,11 +643,7 @@ impl Collector<'_> {
         address_of: bool,
     ) -> Result<Option<SymbolSearch>> {
         let selector_receiver = self.trace.map(|trace| trace.phase("selector_receiver"));
-        if type_switch_guard && let Some(matched) = match_name(self.prefix, "type") {
-            let mut item = Candidate::new("(type)", Kind::KEYWORD, matched, KEYWORD);
-            item.filter = Some("type".into());
-            self.items.push(item);
-        }
+        let types_only = self.selector_types_only(resolver, package, types_only)?;
         if types_only
             && ancestors(self.anchor).any(|node| {
                 node.kind() == "parameter_list"
@@ -617,6 +678,18 @@ impl Collector<'_> {
         } else {
             false
         };
+        // A newly imported package can be present only in the overlay.
+        // It still needs the SDK search and cannot be a type switch guard.
+        let imported = type_switch_guard
+            && !shadowed
+            && qualifier
+                .is_some_and(|name| self.imports.iter().any(|import| import.qualifier == name));
+        let type_switch_guard = type_switch_guard && !types_only && !imported;
+        if type_switch_guard && let Some(matched) = match_name(self.prefix, "type") {
+            let mut item = Candidate::new("(type)", Kind::KEYWORD, matched, KEYWORD);
+            item.filter = Some("type".into());
+            self.items.push(item);
+        }
         drop(same_package);
         drop(selector_receiver);
         let imported_scope = self.trace.map(|trace| trace.phase("imported_scope"));
