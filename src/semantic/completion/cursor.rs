@@ -32,8 +32,17 @@ impl Edit {
 
 pub(super) struct Probe {
     pub(super) edit: Edit,
-    syntax: Option<(Source, usize)>,
+    syntax: Option<Repaired>,
     early: Option<Early>,
+}
+
+struct Repaired {
+    source: Source,
+    repaired_end: usize,
+    // In repaired coordinates, after the contiguous marker. At most one
+    // suffix after the expression and one case label inside the block.
+    extra: [Option<Range<usize>>; 2],
+    argument_fallback: Option<bool>,
 }
 
 enum Early {
@@ -130,7 +139,7 @@ impl Probe {
         let usable = !replace.is_empty()
             && token.byte_range() == replace
             && ancestors(token).all(|node| !node.is_error());
-        let syntax = if usable {
+        let mut syntax = if usable {
             None
         } else {
             repair(
@@ -142,6 +151,23 @@ impl Probe {
                 cancelled,
             )?
         };
+        // A qualified name can look perfectly usable when the parser took
+        // the opening brace of an initializer's body for a literal value.
+        if after_dot && (!usable || token.kind() == "type_identifier") {
+            let base: &Source = syntax.as_ref().map_or(document.indexed(), |s| &s.source);
+            let end = syntax.as_ref().map_or(replace.end, |s| s.repaired_end);
+            if let Some(recovered) = recover_header(
+                base,
+                parser,
+                replace.start..end,
+                text.len() - replace.end,
+                trace,
+                cancelled,
+            )? {
+                syntax = Some(recovered);
+            }
+        }
+        check_optional_cancelled(cancelled)?;
         Ok(Some(Self {
             edit: Edit { replace, offset },
             syntax,
@@ -152,25 +178,38 @@ impl Probe {
     pub(super) fn source<'a>(&'a self, document: &'a DocumentSnapshot<'_>) -> &'a Source {
         self.syntax
             .as_ref()
-            .map_or(document.indexed(), |(source, _)| source)
+            .map_or(document.indexed(), |syntax| &syntax.source)
     }
 
     pub(super) fn original_range(
         &self,
         document: &DocumentSnapshot<'_>,
-        selection: Range<usize>,
+        mut selection: Range<usize>,
     ) -> Option<LspRange> {
-        let original = match &self.syntax {
-            Some((_, repaired_end)) if selection.start >= *repaired_end => {
-                let original_end = self.edit.replace.end;
-                (original_end + selection.start - repaired_end)
-                    ..(original_end + selection.end - repaired_end)
+        if let Some(syntax) = &self.syntax {
+            syntax.source.text.get(selection.clone())?;
+            for extra in syntax.extra.iter().rev().flatten() {
+                if selection.start >= extra.end {
+                    selection = selection.start.checked_sub(extra.len())?
+                        ..selection.end.checked_sub(extra.len())?;
+                } else if selection.end > extra.start {
+                    return None;
+                }
             }
-            Some(_) if selection.end > self.edit.replace.start => return None,
-            _ => selection,
-        };
-        document.text().get(original.clone())?;
-        Some(document.byte_range(original))
+            if selection.start >= syntax.repaired_end {
+                let original = |byte: usize| {
+                    self.edit
+                        .replace
+                        .end
+                        .checked_add(byte.checked_sub(syntax.repaired_end)?)
+                };
+                selection = original(selection.start)?..original(selection.end)?;
+            } else if selection.end > self.edit.replace.start {
+                return None;
+            }
+        }
+        document.text().get(selection.clone())?;
+        Some(document.byte_range(selection))
     }
 
     pub(super) fn anchor<'a>(&self, source: &'a Source) -> Node<'a> {
@@ -224,7 +263,11 @@ impl Probe {
                 .starts_with('(');
             return Site::Selector {
                 receiver,
-                types_only: is_type,
+                types_only: self
+                    .syntax
+                    .as_ref()
+                    .and_then(|s| s.argument_fallback)
+                    .unwrap_or(is_type),
                 type_switch_guard: guard && !is_type && !has_assertion_parens,
                 is_address_of: address_of
                     || selector.parent().is_some_and(|node| {
@@ -519,7 +562,7 @@ fn repair(
     after_dot: bool,
     trace: Option<&Trace>,
     cancelled: Option<&AtomicBool>,
-) -> Result<Option<(Source, usize)>> {
+) -> Result<Option<Repaired>> {
     check_optional_cancelled(cancelled)?;
     let follow = &source.text[replace.end..];
     // A newline after a complete identifier terminates the statement. The
@@ -591,7 +634,585 @@ fn repair(
             repaired = parse_probe(parser, &source.path, text, None, cancelled)?;
         }
     }
-    Ok(Some((repaired, repaired_end)))
+    Ok(Some(Repaired {
+        source: repaired,
+        repaired_end,
+        extra: [None, None],
+        argument_fallback: None,
+    }))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderRole {
+    Value,
+    Initializer,
+    Condition,
+    Update,
+    Range,
+}
+
+// A bracketed name can be an index or a type argument. The grammar also
+// assumes make/new always take a type. Resolve only these ambiguous forms
+// when the collector has the lexical bindings and package index.
+#[derive(Clone, Copy)]
+pub(super) enum SelectorArgument<'a> {
+    Bracket(Node<'a>),
+    Builtin(Node<'a>),
+}
+
+pub(super) fn selector_argument<'a>(anchor: Node<'a>, text: &str) -> Option<SelectorArgument<'a>> {
+    let member = anchor.parent()?;
+    let parent = member.parent()?;
+    let operand = match parent.kind() {
+        "index_expression" if parent.child_by_field_name("index") == Some(member) => {
+            parent.child_by_field_name("operand")?
+        }
+        "type_elem" if parent.parent()?.kind() == "type_arguments" => {
+            let owner = parent.parent()?.parent()?;
+            match owner.kind() {
+                "call_expression" => owner.child_by_field_name("function")?,
+                "generic_type" if owner.parent()?.is_error() => {
+                    owner.child_by_field_name("type")?
+                }
+                _ => return None,
+            }
+        }
+        "type_instantiation_expression" => parent.child_by_field_name("type")?,
+        "argument_list" => {
+            let function = parent.parent()?.child_by_field_name("function")?;
+            if !matches!(node_text(function, text), "make" | "new") {
+                return None;
+            }
+            let first = parent
+                .named_children(&mut parent.walk())
+                .take(HEADER_STEPS)
+                .find(|n| !n.is_extra())?;
+            return (first == member).then_some(SelectorArgument::Builtin(function));
+        }
+        _ => return None,
+    };
+    Some(SelectorArgument::Bracket(operand))
+}
+
+const HEADER_BYTES: usize = 8192;
+pub(super) const HEADER_STEPS: usize = 256;
+
+struct HeaderScan<'a> {
+    remaining: usize,
+    cancelled: Option<&'a AtomicBool>,
+    #[cfg(test)]
+    trace: Option<&'a Trace>,
+}
+
+impl HeaderScan<'_> {
+    fn step(&mut self) -> Option<()> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        #[cfg(test)]
+        if let Some(trace) = self.trace {
+            trace.checkpoint("header_token", self.cancelled);
+        }
+        (!is_cancelled(self.cancelled)).then_some(())
+    }
+}
+
+struct Header<'a> {
+    keyword: Node<'a>,
+    role: HeaderRole,
+    open_parens: usize,
+}
+
+// Walk the prefix once, skipping complete subtrees (including function
+// literal bodies). ERROR may have flattened the operators and delimiters.
+// Never restart a root lookup for each comment.
+fn header_before<'a>(expression: Node<'a>, scan: &mut HeaderScan<'_>) -> Option<Header<'a>> {
+    let mut region = expression;
+    while let Some(parent) = region.parent() {
+        scan.step()?;
+        if matches!(
+            parent.kind(),
+            "block"
+                | "statement_list"
+                | "source_file"
+                | "expression_case"
+                | "type_case"
+                | "communication_case"
+        ) {
+            break;
+        }
+        region = parent;
+        if matches!(
+            region.kind(),
+            "if_statement" | "for_statement" | "expression_switch_statement"
+        ) {
+            break;
+        }
+    }
+    let start = expression.start_byte();
+    if start - region.start_byte() > HEADER_BYTES {
+        return None;
+    }
+    let mut walk = region.walk();
+    let mut keyword = None;
+    let mut role = HeaderRole::Value;
+    let mut open_parens = 0usize;
+    while walk.node().start_byte() < start {
+        scan.step()?;
+        let node = walk.node();
+        if (node.end_byte() > start || node.is_error()) && walk.goto_first_child() {
+            continue;
+        }
+        match node.kind() {
+            "if" | "switch" | "for" => {
+                keyword = Some(node);
+                role = HeaderRole::Value;
+                open_parens = 0;
+            }
+            "{" | "}" | "case" | "default" | "select" => keyword = None,
+            ":=" if open_parens == 0 => role = HeaderRole::Initializer,
+            "range" if open_parens == 0 => role = HeaderRole::Range,
+            ";" if open_parens == 0 => {
+                role = match role {
+                    HeaderRole::Value | HeaderRole::Initializer => HeaderRole::Condition,
+                    HeaderRole::Condition => HeaderRole::Update,
+                    _ => return None,
+                };
+            }
+            "(" => open_parens += 1,
+            ")" => open_parens = open_parens.saturating_sub(1),
+            _ => {}
+        }
+        while !walk.goto_next_sibling() {
+            scan.step()?;
+            if !walk.goto_parent() {
+                return None;
+            }
+        }
+    }
+    let keyword = keyword?;
+    if matches!(role, HeaderRole::Update | HeaderRole::Range) && keyword.kind() != "for" {
+        return None;
+    }
+    Some(Header {
+        keyword,
+        role,
+        open_parens,
+    })
+}
+
+// Only extend across contiguous parts of the same expression. In a
+// recovery tree a call can incorrectly consume the next line's '('.
+fn header_expression<'a>(
+    source: &'a Source,
+    member: Node<'a>,
+    original_end: usize,
+    scan: &mut HeaderScan<'_>,
+) -> Option<(Node<'a>, usize)> {
+    let mut expr = member;
+    while let Some(parent) = expr.parent() {
+        scan.step()?;
+        if parent.end_byte() > original_end || parent.end_byte() - member.end_byte() > HEADER_BYTES
+        {
+            break;
+        }
+        if parent.has_error() {
+            // A damaged right operand can contain the next statement, e.g.
+            // "x.Ready == true\nnext := mk()". Try the line boundary and
+            // accept it only if both statements survive re-parsing.
+            if parent.kind() == "binary_expression"
+                && let Some((line, _)) =
+                    source.text[expr.end_byte()..parent.end_byte()].split_once('\n')
+                && !line.trim().is_empty()
+            {
+                let mut end = expr.end_byte() + line.trim_end().len();
+                let last = leaf(parent, end - 1);
+                if last.kind() == "comment" {
+                    end = last.start_byte();
+                }
+                return Some((parent, end));
+            }
+            break;
+        }
+        match parent.kind() {
+            "binary_expression"
+            | "unary_expression"
+            | "parenthesized_expression"
+            | "parenthesized_type"
+            | "index_expression"
+            | "type_elem"
+            | "type_arguments"
+            | "generic_type"
+            | "type_instantiation_expression"
+            | "argument_list"
+            | "call_expression" => {}
+            _ => break,
+        }
+        if parent.end_byte() > expr.end_byte() {
+            let (_, newline) =
+                header_tail(&source.text[..parent.end_byte()], expr.end_byte(), scan)?;
+            if newline {
+                break;
+            }
+        }
+        expr = parent;
+    }
+    Some((expr, expr.end_byte()))
+}
+
+// Locate the next real token, recording semicolon-inserting newlines
+// even inside a block comment. Never inspect an unbounded comment tail.
+fn header_tail(text: &str, mut at: usize, scan: &mut HeaderScan<'_>) -> Option<(usize, bool)> {
+    let limit = text.floor_char_boundary((at + HEADER_BYTES).min(text.len()));
+    let mut newline = false;
+    loop {
+        scan.step()?;
+        let rest = &text[at..limit];
+        let trimmed = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+        let skip = if let Some(comment) = trimmed.strip_prefix("/*") {
+            comment.find("*/")? + 4
+        } else if trimmed.starts_with("//") {
+            trimmed.find('\n').unwrap_or(trimmed.len())
+        } else {
+            if trimmed.is_empty() && limit < text.len() {
+                return None;
+            }
+            newline |= rest[..rest.len() - trimmed.len()].contains('\n');
+            return Some((limit - trimmed.len(), newline));
+        };
+        let next = limit - trimmed.len() + skip;
+        newline |= text[at..next].contains('\n');
+        at = next;
+    }
+}
+
+// A bare statement needs a clause to keep it inside the switch. Look
+// through the whole top level before introducing a synthetic default.
+fn switch_label(source: &Source, brace: usize, scan: &mut HeaderScan<'_>) -> Option<&'static str> {
+    let mut walk = source.tree.root_node().walk();
+    while walk.goto_first_child_for_byte(brace).is_some() {
+        scan.step()?;
+    }
+    let mut depth = 0usize;
+    let mut label = "";
+    loop {
+        scan.step()?;
+        let node = walk.node();
+        if node.start_byte() > brace + HEADER_BYTES {
+            return None;
+        }
+        if !matches!(
+            node.kind(),
+            "comment" | "interpreted_string_literal" | "raw_string_literal" | "rune_literal"
+        ) && walk.goto_first_child()
+        {
+            continue;
+        }
+        match node.kind() {
+            "{" => depth += 1,
+            "}" if depth == 1 => return Some(label),
+            "}" => depth = depth.checked_sub(1)?,
+            "comment" => {}
+            _ if depth == 1 && !node.is_missing() => {
+                if matches!(node_text(node, &source.text), "case" | "default") {
+                    // Leaving bare statements in front of a later clause
+                    // loses the switch node. Keep that clause unchanged.
+                    return Some(if label.is_empty() { "" } else { "case false: " });
+                }
+                label = "default: ";
+            }
+            _ => {}
+        }
+        while !walk.goto_next_sibling() {
+            scan.step()?;
+            if !walk.goto_parent() {
+                return Some(label);
+            }
+        }
+    }
+}
+
+fn recover_header(
+    source: &Source,
+    parser: &mut Parser,
+    marker: Range<usize>,
+    tail_len: usize,
+    trace: Option<&Trace>,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Option<Repaired>> {
+    let start = marker.start;
+    let anchor = leaf(source.tree.root_node(), start);
+    let Some((member, receiver, is_type)) = selector(anchor) else {
+        return Ok(None);
+    };
+    let possible_literal = is_type
+        && member
+            .parent()
+            .is_some_and(|n| n.kind() == "composite_literal");
+    if anchor.start_byte() != start
+        || anchor.end_byte() > marker.end
+        || (!possible_literal && !ancestors(anchor).any(|node| node.is_error()))
+    {
+        return Ok(None);
+    }
+    let mut scan = HeaderScan {
+        remaining: HEADER_STEPS,
+        cancelled,
+        #[cfg(test)]
+        trace,
+    };
+    let original_end = marker.end + tail_len;
+    let Some((expression, mut insert_at)) =
+        header_expression(source, member, original_end, &mut scan)
+    else {
+        return Ok(None);
+    };
+    let Some(header) = header_before(expression, &mut scan) else {
+        return Ok(None);
+    };
+    let Header {
+        keyword,
+        role,
+        open_parens,
+    } = header;
+    let original = &source.text[..original_end];
+    if insert_at > original_end || open_parens > 8 {
+        return Ok(None);
+    }
+    let mut separator = match (keyword.kind(), role) {
+        ("if", HeaderRole::Initializer) => "; true",
+        ("switch", HeaderRole::Initializer) | ("for", HeaderRole::Condition) => ";",
+        ("for", HeaderRole::Initializer) => ";;",
+        _ => "",
+    };
+    let Some((mut next, mut newline)) = header_tail(original, insert_at.max(marker.end), &mut scan)
+    else {
+        return Ok(None);
+    };
+    while !newline && separator.starts_with(';') && original[next..].starts_with(';') {
+        separator = &separator[1..];
+        insert_at = next + 1;
+        let Some(tail) = header_tail(original, insert_at, &mut scan) else {
+            return Ok(None);
+        };
+        (next, newline) = tail;
+    }
+    let tail = &original[next..];
+    let existing = !newline && tail.starts_with('{');
+    if !existing && !newline && !tail.is_empty() && !tail.starts_with('}') {
+        return Ok(None);
+    }
+    if existing && open_parens != 0 {
+        return Ok(None);
+    }
+    let label = if keyword.kind() == "switch" && existing {
+        let Some(needed) = switch_label(source, next, &mut scan) else {
+            return Ok(None);
+        };
+        needed
+    } else {
+        ""
+    };
+    if existing && separator.is_empty() && label.is_empty() {
+        return Ok(None);
+    }
+    check_optional_cancelled(cancelled)?;
+
+    let mut text = source.text.as_ref().clone();
+    if open_parens > 0 {
+        // missing_closers may have placed ')' after the function's '}'.
+        text.truncate(original_end);
+        if tail.is_empty() {
+            text.push_str("\n}");
+        }
+    }
+    text.replace_range(anchor.byte_range(), PLACEHOLDER);
+    let shifted = |at: usize| start + PLACEHOLDER.len() + (at - anchor.end_byte());
+    let mut repaired_end = shifted(marker.end);
+    let mut extra = [None, None];
+    let at = shifted(insert_at);
+    let mut suffix = ")".repeat(open_parens);
+    suffix.push_str(separator);
+    let brace = if existing {
+        shifted(next) + suffix.len()
+    } else {
+        let brace = at + suffix.len() + 1;
+        suffix.push_str(" {}");
+        if newline && !tail.is_empty() && !tail.starts_with('}') && marker.end == anchor.end_byte()
+        {
+            suffix.push(';');
+        }
+        brace
+    };
+    text.insert_str(at, &suffix);
+    if insert_at == anchor.end_byte() {
+        repaired_end += suffix.len();
+    } else if !suffix.is_empty() {
+        extra[0] = Some(at..at + suffix.len());
+    }
+    if !label.is_empty() {
+        text.insert_str(brace + 1, label);
+        extra[1] = Some(brace + 1..brace + 1 + label.len());
+    }
+    let mapped = |byte| shifted(byte) + suffix.len() + label.len();
+    let original_close = ancestors(member)
+        .find(|n| is_function(*n))
+        .and_then(|n| n.child_by_field_name("body"))
+        .and_then(|body| body.child(body.child_count().checked_sub(1)?))
+        .filter(|n| n.kind() == "}" && !n.is_missing() && n.end_byte() <= original_end)
+        .map(|n| mapped(n.end_byte()));
+    let following = (!existing && !tail.is_empty()).then(|| mapped(next));
+    if let Some(trace) = trace {
+        trace.parse();
+    }
+    let candidate = parse_probe(parser, &source.path, text, None, cancelled)?;
+    let field = leaf(candidate.tree.root_node(), start);
+    if field.byte_range() != (start..start + PLACEHOLDER.len())
+        || !valid_header(
+            field,
+            &candidate.text,
+            receiver.byte_range(),
+            header,
+            brace,
+            following,
+            original_close,
+        )
+    {
+        return Ok(None);
+    }
+    Ok(Some(Repaired {
+        source: candidate,
+        repaired_end,
+        extra,
+        argument_fallback: selector_argument(anchor, &source.text).map(|_| is_type),
+    }))
+}
+
+// The next clause must be a sibling of the one enclosing this statement
+// list. A keyword belonging to a nested or outer switch is not a boundary.
+fn sibling_clause(list: Node<'_>, token: Node<'_>) -> bool {
+    let (Some(current), Some(next)) = (list.parent(), token.parent()) else {
+        return false;
+    };
+    let Some(outer) = current.parent() else {
+        return false;
+    };
+    let case = match outer.kind() {
+        "expression_switch_statement" => "expression_case",
+        "type_switch_statement" => "type_case",
+        "select_statement" => "communication_case",
+        _ => return false,
+    };
+    next.parent() == Some(outer)
+        && current.end_byte() <= next.start_byte()
+        && next.start_byte() == token.start_byte()
+        && [current, next]
+            .iter()
+            .all(|n| n.kind() == case || n.kind() == "default_case")
+}
+
+fn valid_header(
+    field: Node<'_>,
+    text: &str,
+    receiver: Range<usize>,
+    header: Header<'_>,
+    brace: usize,
+    following: Option<usize>,
+    original_close: Option<usize>,
+) -> bool {
+    let Header { keyword, role, .. } = header;
+    let Some((member, operand, is_type)) = selector(field) else {
+        return false;
+    };
+    if operand.byte_range() != receiver || (is_type && selector_argument(field, text).is_none()) {
+        return false;
+    }
+    let kind = match keyword.kind() {
+        "if" => "if_statement",
+        "switch" => "expression_switch_statement",
+        "for" => "for_statement",
+        _ => return false,
+    };
+    let Some(control) =
+        ancestors(member).find(|n| n.kind() == kind && n.start_byte() == keyword.start_byte())
+    else {
+        return false;
+    };
+    let Some(function) = ancestors(control).find(|n| is_function(*n)) else {
+        return false;
+    };
+    if original_close.is_some_and(|end| {
+        function
+            .child_by_field_name("body")
+            .is_none_or(|body| body.end_byte() != end)
+    }) {
+        return false;
+    }
+    if let Some(next) = following {
+        if control.end_byte() != brace + 2
+            || next < control.end_byte()
+            || next >= function.end_byte()
+        {
+            return false;
+        }
+        let token = leaf(function, next);
+        if token.kind() == "}" {
+            if !ancestors(control).any(|n| Some(n) == token.parent()) {
+                return false;
+            }
+        } else {
+            let Some(list) = ancestors(control).find(|n| n.kind() == "statement_list") else {
+                return false;
+            };
+            let separate = if matches!(token.kind(), "case" | "default") {
+                sibling_clause(list, token)
+            } else {
+                ancestors(token)
+                    .any(|n| !n.is_error() && n.start_byte() == next && n.parent() == Some(list))
+            };
+            if !separate {
+                return false;
+            }
+        }
+    }
+    let body = match kind {
+        "if_statement" => control.child_by_field_name("consequence"),
+        "for_statement" => control.child_by_field_name("body"),
+        _ => control
+            .children(&mut control.walk())
+            .find(|n| n.kind() == "{"),
+    };
+    if body.is_none_or(|n| n.start_byte() != brace || n.is_missing()) {
+        return false;
+    }
+    let owner = if kind == "for_statement" && role != HeaderRole::Value {
+        let Some(clause) = ancestors(member).find(|n| {
+            matches!(n.kind(), "for_clause" | "range_clause") && n.parent() == Some(control)
+        }) else {
+            return false;
+        };
+        clause
+    } else {
+        control
+    };
+    let init = owner.child_by_field_name("initializer");
+    let slot = match role {
+        HeaderRole::Initializer => init
+            .filter(|n| n.kind() == "short_var_declaration")
+            .and_then(|n| n.child_by_field_name("right")),
+        HeaderRole::Range => owner.child_by_field_name("right"),
+        HeaderRole::Update => owner.child_by_field_name("update"),
+        HeaderRole::Condition if init.is_none() && kind != "for_statement" => return false,
+        _ if kind == "expression_switch_statement" => owner.child_by_field_name("value"),
+        _ if owner == control && kind == "for_statement" => control
+            .named_children(&mut control.walk())
+            .find(|n| !n.is_extra()),
+        _ => owner.child_by_field_name("condition"),
+    };
+    slot.is_some_and(|slot| !slot.has_error() && ancestors(member).any(|n| n == slot))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PROBE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn parse_probe(
@@ -601,6 +1222,8 @@ fn parse_probe(
     previous: Option<&Tree>,
     cancelled: Option<&AtomicBool>,
 ) -> Result<Source> {
+    #[cfg(test)]
+    PROBE_PARSES.set(PROBE_PARSES.get() + 1);
     match cancelled {
         Some(cancelled) => {
             Source::parse_incremental_cancellable(parser, path, Arc::new(text), previous, cancelled)

@@ -383,6 +383,1050 @@ fn pkg(dir: impl AsRef<Path>, import_path: &str, name: &str, files: &[&str]) -> 
     json!({ "Dir": dir.as_ref(), "ImportPath": import_path, "Name": name, "GoFiles": files })
 }
 
+const CONTROL_HEADER: &str = concat!(
+    "package sample\n\nimport \"flag\"\n\n",
+    "type State struct {\n    Index bool\n    Inputs []int\n}\n\n",
+    "func (State) Inspect() bool { return true }\n",
+    "func mk() State { return State{} }\n",
+    "func F[T any]() bool { return true }\n\n",
+    "func use(s State, v any) {\n    ",
+);
+
+fn control_engine() -> (TestProject, Engine, PathBuf) {
+    control_engine_with("")
+}
+
+fn control_engine_with(sibling: &str) -> (TestProject, Engine, PathBuf) {
+    control_engine_with_imports(sibling, &[])
+}
+
+fn control_engine_with_imports(
+    sibling: &str,
+    imports: &[(&str, &str)],
+) -> (TestProject, Engine, PathBuf) {
+    let (project, mut engine, path) = engine();
+    project.write("other.go", &format!("package sample\n{sibling}\n"));
+    let flag = project.write(
+        "flag/flag.go",
+        concat!(
+            "package flag\ntype Flag struct{ Name string }\ntype FlagSet struct{}\n",
+            "type ErrorHandling int\nvar CommandLine *FlagSet\nfunc Int(name string) *int { return nil }\n",
+            "func IntVar(p *int) {}\n",
+        ),
+    );
+    let mut packages = vec![
+        pkg(
+            &project.root,
+            "example.test/controlheader",
+            "sample",
+            &["sample.go", "other.go"],
+        ),
+        pkg(flag.parent().unwrap(), "flag", "flag", &["flag.go"]),
+    ];
+    for &(import, declarations) in imports {
+        let name = import.rsplit('/').next().unwrap();
+        let file = project.write(
+            &format!("{import}/lib.go"),
+            &format!("package {name}\n{declarations}\n"),
+        );
+        packages.push(pkg(file.parent().unwrap(), import, name, &["lib.go"]));
+    }
+    install(&mut engine, listing(&project, &packages, false), false);
+    (project, engine, path)
+}
+
+const CONTROLS: [&str; 4] = ["if", "if true {} else if", "switch", "for"];
+
+fn control_items(
+    engine: &mut Engine,
+    path: &Path,
+    marked: &str,
+    name: &str,
+    expect_type: bool,
+) -> Vec<CompletionItem> {
+    let (text, position) = open(engine, path, marked, 1);
+    {
+        let mut snapshot = engine.snapshot();
+        let document = snapshot.document(path).unwrap().unwrap();
+        let probe = Probe::new(&document, snapshot.parser(), position, None, None)
+            .unwrap()
+            .unwrap();
+        let source = probe.source(&document);
+        let Site::Selector {
+            receiver,
+            types_only,
+            ..
+        } = probe.site(source, &text, None).unwrap()
+        else {
+            panic!("{marked}\n{}", source.tree.root_node().to_sexp());
+        };
+        assert_eq!(node_text(receiver, &source.text), name, "{marked}");
+        // Ambiguous arguments are disambiguated during candidate collection.
+        if cursor::selector_argument(probe.anchor(source), &source.text).is_none() {
+            assert_eq!(
+                types_only,
+                expect_type,
+                "{marked}\n{}",
+                source.tree.root_node().to_sexp()
+            );
+        }
+        assert_eq!(document.text(), text);
+    }
+    let results = items(engine, path, position, &Default::default());
+    if expect_type {
+        assert_labels(&results, &[], &["Int", "IntVar", "CommandLine"]);
+    }
+    results
+}
+
+#[test]
+fn incomplete_control_header_members_and_edits() {
+    let (_project, mut engine, path) = control_engine();
+    for head in CONTROLS {
+        for prefix in ["", "I", "In"] {
+            for (receiver, expected) in [
+                (
+                    "flag",
+                    &[("Int", Kind::FUNCTION), ("IntVar", Kind::FUNCTION)][..],
+                ),
+                (
+                    "s",
+                    &[
+                        ("Index", Kind::FIELD),
+                        ("Inputs", Kind::FIELD),
+                        ("Inspect", Kind::METHOD),
+                    ][..],
+                ),
+            ] {
+                let start = format!("{CONTROL_HEADER}{head} {receiver}.");
+                let text = format!("{start}{prefix}¦\n}}");
+                let results = control_items(&mut engine, &path, &text, receiver, false);
+                for &(label, kind) in expected {
+                    let result = item(&results, label);
+                    assert_eq!(result.kind, Some(kind), "{text}");
+                    let call = if kind == Kind::FIELD { "" } else { "()" };
+                    assert_eq!(
+                        apply(&marked(&text).0, result),
+                        format!("{start}{label}{call}\n}}")
+                    );
+                    assert!(result.additional_text_edits.is_none());
+                }
+            }
+        }
+    }
+    for head in [
+        "for range",
+        "for _, v := range",
+        "for _, s := range",
+        "for _, s = range",
+    ] {
+        for prefix in ["", "In"] {
+            let text = format!("{CONTROL_HEADER}{head} s.{prefix}¦\n}}");
+            let results = control_items(&mut engine, &path, &text, "s", false);
+            assert_eq!(item(&results, "Inputs").kind, Some(Kind::FIELD));
+        }
+    }
+}
+
+#[test]
+fn incomplete_control_header_initializers_reuse_existing_bodies() {
+    let (_project, mut engine, path) = control_engine();
+    for head in CONTROLS {
+        for tail in [
+            "",
+            "\n}",
+            " {",
+            " {\n}",
+            " {}\n}",
+            " { println(1) }\n}",
+            " { // keep\nprintln(1) }\n}",
+            " /* keep */ {}\n}",
+        ] {
+            for prefix in ["", "In"] {
+                let start = format!("{CONTROL_HEADER}{head} x := flag.");
+                let text = format!("{start}{prefix}¦{tail}");
+                let results = control_items(&mut engine, &path, &text, "flag", false);
+                for label in ["Int", "IntVar"] {
+                    let result = item(&results, label);
+                    assert_eq!(result.kind, Some(Kind::FUNCTION), "{text}");
+                    assert_eq!(
+                        apply(&marked(&text).0, result),
+                        format!("{start}{label}(){tail}")
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn incomplete_control_header_bindings_obey_initializer_and_body_boundaries() {
+    let (_project, mut engine, path) = control_engine();
+    let outer = "x := struct{ Inner int }{}\n    ";
+    for head in CONTROLS {
+        for prefix in ["", "In"] {
+            for (receiver, statement, expected, absent) in [
+                (
+                    "x",
+                    format!("{outer}{head} x := x.{prefix}¦"),
+                    &["Inner"][..],
+                    &["Index", "Inspect"][..],
+                ),
+                (
+                    "x",
+                    format!("{outer}{head} x := mk(); x.{prefix}¦"),
+                    &["Index", "Inputs", "Inspect"],
+                    &["Inner"],
+                ),
+                (
+                    "flag",
+                    format!("{head} flag := mk(); flag.{prefix}¦"),
+                    &["Index", "Inputs", "Inspect"],
+                    &["Int", "IntVar", "Flag"],
+                ),
+                (
+                    "flag",
+                    format!("{head} flag := flag.{prefix}¦"),
+                    &["Int", "IntVar"],
+                    &["Index", "Inspect"],
+                ),
+            ] {
+                let text = format!("{CONTROL_HEADER}{statement}\n}}");
+                let results = control_items(&mut engine, &path, &text, receiver, false);
+                assert_labels(&results, expected, absent);
+            }
+        }
+        let semicolon = if head == "for" { ";" } else { "" };
+        let text = format!(
+            "{CONTROL_HEADER}{outer}{head} x := mk(); x.Index{semicolon} {{}}\n_ = x.In¦\n}}"
+        );
+        let results = control_items(&mut engine, &path, &text, "x", false);
+        assert_labels(&results, &["Inner"], &["Index", "Inspect"]);
+    }
+}
+
+#[test]
+fn incomplete_control_header_respects_type_positions_and_nested_expressions() {
+    let (_project, mut engine, path) = control_engine();
+    for pattern in [
+        "var x flag.@",
+        "type T flag.@",
+        "var f func(x flag.@)",
+        "var f func() flag.@",
+        "_ = v.(flag.@)",
+        "switch v.(type) { case flag.@: }",
+        "if _, ok := v.(flag.@)",
+        "if make(flag.@)",
+        "if new(flag.@)",
+        "if F[flag.@]()",
+        "if func(flag.@) {}",
+        "if x := (flag.@{}); x.Name != \"\" {}",
+        "if true { var x flag.@ }",
+        "select { default: var x flag.@ }",
+        "if true {}\nvar x flag.@\n???",
+    ] {
+        for prefix in ["", "In"] {
+            let statement = pattern.replace('@', &format!("{prefix}¦"));
+            let text = format!("{CONTROL_HEADER}{statement}\n}}");
+            let results = control_items(&mut engine, &path, &text, "flag", true);
+            assert_labels(
+                &results,
+                if prefix.is_empty() {
+                    &["Flag", "FlagSet"]
+                } else {
+                    &[]
+                },
+                &["Int", "IntVar", "CommandLine"],
+            );
+        }
+    }
+    let text = format!("{CONTROL_HEADER}if x := (flag.Flag¦{{}}); x.Name != \"\" {{}}\n}}");
+    assert_labels(
+        &control_items(&mut engine, &path, &text, "flag", true),
+        &["Flag"],
+        &[],
+    );
+    for statement in [
+        "values := map[any]bool{}; if values[flag.In¦]",
+        "values := map[any]func() bool{}; if values[flag.In¦]()",
+        "make := func(any) bool { return true }; if make(flag.In¦)",
+        "new := func(any) bool { return true }; if new(flag.In¦)",
+        "if check(flag.In¦)",
+        "if 变量 := flag.In¦",
+        "if /* keep */ flag.In¦",
+        "if true {}\n_ = flag.In¦\n???",
+        "select { default: _ = flag.In¦ }",
+    ] {
+        let text = format!("{CONTROL_HEADER}{statement}\n}}");
+        let results = control_items(&mut engine, &path, &text, "flag", false);
+        assert_labels(&results, &["Int", "IntVar"], &[]);
+    }
+    for statement in ["// if flag.¦", "/* if flag.In¦ */", "_ = \"if flag.¦\""] {
+        let text = format!("{CONTROL_HEADER}{statement}\n}}");
+        assert!(complete(&mut engine, &path, &text).is_empty(), "{text}");
+    }
+    let text = format!(
+        "{}if make(flag.In¦)\n}}",
+        CONTROL_HEADER.replace("func use", "func make(any) bool { return true }\nfunc use")
+    );
+    let results = control_items(&mut engine, &path, &text, "flag", false);
+    assert_labels(&results, &["Int", "IntVar"], &[]);
+}
+
+#[test]
+fn incomplete_control_header_preserves_statement_boundaries_and_original_ranges() {
+    let (_project, mut engine, path) = control_engine();
+    for (head, name, word, result, insert) in [
+        ("if", "s", "In¦dex", "Index", "Index"),
+        ("if", "flag", "In¦t", "Int", "Int()"),
+        ("if x :=", "flag", "¦", "Int", "Int()"),
+        ("switch x := mk();", "x", "In¦", "Inspect", "Inspect()"),
+        ("for x := mk();", "x", "¦", "Index", "Index"),
+        ("for _, s := range", "s", "In¦", "Inputs", "Inputs"),
+    ] {
+        for tail in [
+            "",
+            " }",
+            "\n}",
+            " // keep",
+            " // keep\n}",
+            " /* keep */\n}",
+            " /* keep\n*/ next := mk()\n}",
+            " /* keep\n*/ (println)(1)\n}",
+            "\n(println)(1)\n}",
+            "\nprintln(s.Index)\n}",
+            "\r\nnext := mk()\r\n}",
+            " // keep\r\nnext := mk()\r\n}",
+        ] {
+            let before = format!("{CONTROL_HEADER}/*🙂*/ {head} {name}.");
+            let text = format!("{before}{word}{tail}");
+            let results = control_items(&mut engine, &path, &text, name, false);
+            let (buffer, position) = marked(&text);
+            let chosen = item(&results, result);
+            assert_eq!(apply(&buffer, chosen), format!("{before}{insert}{tail}"));
+            let start = marked(&format!("{before}¦")).1;
+            let width = word.replace('¦', "").len() as u32;
+            assert_eq!(
+                edit(chosen).range,
+                lsp_types::Range::new(start, Position::new(start.line, start.character + width))
+            );
+            let mut snapshot = engine.snapshot();
+            let document = snapshot.document(&path).unwrap().unwrap();
+            let probe = Probe::new(&document, snapshot.parser(), position, None, None)
+                .unwrap()
+                .unwrap();
+            let source = probe.source(&document);
+            let anchor = probe.anchor(source);
+            let statement = cursor::ancestors(anchor)
+                .find(|n| {
+                    matches!(
+                        n.kind(),
+                        "if_statement" | "for_statement" | "expression_switch_statement"
+                    )
+                })
+                .unwrap_or_else(|| panic!("{text}\n{}", source.tree.root_node().to_sexp()));
+            assert!(source.text[statement.start_byte()..].starts_with(head));
+            assert_eq!(
+                probe.original_range(&document, 0..before.len()),
+                Some(document.byte_range(0..before.len()))
+            );
+            assert_eq!(probe.original_range(&document, anchor.byte_range()), None);
+            assert_eq!(
+                probe.original_range(&document, before.len() - 1..statement.end_byte()),
+                None
+            );
+            assert_eq!(
+                probe.original_range(&document, anchor.end_byte()..statement.end_byte()),
+                None
+            );
+            assert_eq!(
+                probe.original_range(&document, source.text.len()..source.text.len()),
+                tail.ends_with('}')
+                    .then(|| document.byte_range(buffer.len()..buffer.len()))
+            );
+            if name == "x" {
+                let bindings = crate::scope::visible_bindings(
+                    source.tree.root_node(),
+                    anchor.start_byte(),
+                    &source.text,
+                );
+                let x = bindings.iter().find(|binding| binding.name == "x").unwrap();
+                assert_eq!(
+                    node_text(x.binding.initializer.unwrap(), &source.text),
+                    "mk()"
+                );
+            }
+            for token in [
+                "// keep",
+                "/* keep */",
+                "/* keep\n*/",
+                "(println)(1)",
+                "println(s.Index)",
+                "next := mk()",
+                "}",
+            ] {
+                if !tail.contains(token) {
+                    continue;
+                }
+                let offset = source.text.rfind(token).unwrap();
+                let original = buffer.rfind(token).unwrap();
+                assert!(offset >= statement.end_byte(), "{text}\n{}", source.text);
+                assert_eq!(
+                    probe.original_range(&document, offset..offset + token.len()),
+                    Some(document.byte_range(original..original + token.len()))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn incomplete_control_header_keeps_calls_and_limits_probe_parses() {
+    let (_project, mut engine, path) = control_engine();
+    for (statement, parses) in [
+        ("if s.Index¦ {}", 0),
+        ("switch s.Index¦ {}", 0),
+        ("for s.Index¦ {}", 0),
+        ("for x := mk(); x.Index¦; {}", 0),
+        ("_ = flag.In¦", 0),
+        ("if true {}\n_ = flag.In¦\n???", 0),
+        ("if s.¦ {}", 1),
+        ("switch s.¦ {}", 1),
+        ("for s.¦ {}", 1),
+        ("for x := mk(); x.¦; {}", 1),
+        ("_ = flag.¦", 1),
+        ("for range s.¦ {}", 1),
+        ("if x := (flag.Flag¦{}); x.Name != \"\" {}", 0),
+        ("if new(flag.In¦) {}", 0),
+        ("if F[flag.In¦]() {}", 0),
+        ("if flag.In¦", 2),
+        ("if x := mk(); x.In¦", 2),
+    ] {
+        let text = format!("{CONTROL_HEADER}{statement}\n}}");
+        let (_, position) = open(&mut engine, &path, &text, 1);
+        let mut snapshot = engine.snapshot();
+        let document = snapshot.document(&path).unwrap().unwrap();
+        cursor::PROBE_PARSES.set(0);
+        let _ = Probe::new(&document, snapshot.parser(), position, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor::PROBE_PARSES.get(), parses, "{text}");
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert!(
+            Probe::new(
+                &document,
+                snapshot.parser(),
+                position,
+                None,
+                Some(&cancelled)
+            )
+            .is_err()
+        );
+        assert_eq!(cursor::PROBE_PARSES.get(), parses);
+    }
+    let text = format!("{CONTROL_HEADER}if flag.In¦t() // keep\n}}");
+    let results = control_items(&mut engine, &path, &text, "flag", false);
+    let int = item(&results, "Int");
+    assert_eq!(edit(int).new_text, "Int");
+    assert_eq!(apply(&marked(&text).0, int), marked(&text).0);
+}
+
+#[test]
+fn incomplete_control_header_maps_existing_delimiters_and_blocks() {
+    let (_project, mut engine, path) = control_engine();
+    for (statement, delimiter, inserted, name, label) in [
+        (
+            "if x := flag.In¦ { println(1) }",
+            "{",
+            "; true",
+            "flag",
+            "Int",
+        ),
+        (
+            "switch x := flag.In¦ { println(1) }",
+            "{",
+            "default:",
+            "flag",
+            "Int",
+        ),
+        (
+            "switch x := flag.In¦ { case true: println(1) }",
+            "{",
+            ";",
+            "flag",
+            "Int",
+        ),
+        (
+            "switch x := mk(); x.In¦ { println(1) }",
+            "{",
+            "default:",
+            "x",
+            "Index",
+        ),
+        (
+            "for x := mk(); x.In¦ { println(1) }",
+            "{",
+            ";",
+            "x",
+            "Index",
+        ),
+        ("for x := mk(); x.In¦;", ";", "{}", "x", "Index"),
+        ("if flag.In¦t()", "()", "{}", "flag", "Int"),
+        ("if x := mk(); x.In¦spect()", "()", "{}", "x", "Inspect"),
+        ("if F[flag.¦]()", "]()", "{}", "flag", "Flag"),
+    ] {
+        let text = format!("{CONTROL_HEADER}{statement}\n    next := mk()\n}}");
+        let results = control_items(&mut engine, &path, &text, name, label == "Flag");
+        item(&results, label);
+        let (buffer, position) = marked(&text);
+        let mut snapshot = engine.snapshot();
+        let document = snapshot.document(&path).unwrap().unwrap();
+        let probe = Probe::new(&document, snapshot.parser(), position, None, None)
+            .unwrap()
+            .unwrap();
+        let source = probe.source(&document);
+        let anchor = probe.anchor(source);
+        let find_after = |text: &str, start: usize, token: &str| {
+            let at = start
+                + text[start..]
+                    .find(token)
+                    .unwrap_or_else(|| panic!("{statement}: missing {token} in {text}"));
+            at..at + token.len()
+        };
+        let added = find_after(&source.text, anchor.end_byte(), inserted);
+        let list = cursor::ancestors(anchor)
+            .find(|n| n.kind() == "statement_list")
+            .unwrap();
+        assert!(
+            list.named_children(&mut list.walk()).any(|n| {
+                n.kind() == "short_var_declaration" && node_text(n, &source.text) == "next := mk()"
+            }),
+            "{statement}\n{}",
+            source.text
+        );
+        assert_eq!(
+            probe.original_range(&document, added.clone()),
+            None,
+            "{statement}"
+        );
+        assert_eq!(
+            probe.original_range(&document, added.start - 1..added.end + 1),
+            None
+        );
+        for token in [delimiter, "println(1)", "next := mk()"] {
+            if !buffer[probe.edit.replace.end..].contains(token) {
+                continue;
+            }
+            let original = find_after(&buffer, probe.edit.replace.end, token);
+            let repaired = find_after(&source.text, anchor.end_byte(), token);
+            assert_eq!(
+                probe.original_range(&document, repaired),
+                Some(document.byte_range(original)),
+                "{statement}"
+            );
+        }
+    }
+}
+
+#[test]
+fn incomplete_control_header_disambiguates_visible_operands() {
+    let (_project, mut engine, path) = control_engine_with(concat!(
+        "import \"flag\"\nvar m map[*flag.FlagSet]func() bool\n",
+        "var slice []func() bool\nvar array [3]func() bool\n",
+        "func G[T any]() bool { return true }\ntype Box[T any] struct{}\n",
+        "func make(any) bool { return true }\nfunc new(any) bool { return true }",
+    ));
+    for pattern in [
+        "if F[flag.@]",
+        "if F[flag.@]()",
+        "if !F[flag.@]()",
+        "if true && F[flag.@]()",
+        "if !G[flag.@]() {}",
+        "if G[flag.@]",
+        "if Box[flag.@]",
+        "if Box[flag.@]()",
+    ] {
+        for prefix in ["", "In"] {
+            let text = format!(
+                "{CONTROL_HEADER}{}\n}}",
+                pattern.replace('@', &format!("{prefix}¦"))
+            );
+            let results = control_items(&mut engine, &path, &text, "flag", true);
+            if prefix.is_empty() {
+                assert_labels(&results, &["Flag", "FlagSet"], &[]);
+                assert_eq!(edit(item(&results, "Flag")).new_text, "Flag", "{text}");
+            } else {
+                assert_labels(&results, &["ErrorHandling"], &["Int", "IntVar"]);
+            }
+        }
+    }
+    for statement in [
+        "if m[flag.Com¦]()",
+        "if !m[flag.Com¦]() {}",
+        "if slice[flag.Com¦]()",
+        "if array[flag.Com¦]()",
+        "F := m; if F[flag.Com¦]()",
+        "if F := m; !F[flag.Com¦]()",
+    ] {
+        let text = format!("{CONTROL_HEADER}{statement}\n}}");
+        let results = control_items(&mut engine, &path, &text, "flag", false);
+        assert_labels(&results, &["CommandLine"], &[]);
+    }
+    for name in ["make", "new"] {
+        let text = format!("{CONTROL_HEADER}if !{name}(flag.In¦)\n}}");
+        assert_labels(
+            &control_items(&mut engine, &path, &text, "flag", false),
+            &["Int", "IntVar"],
+            &[],
+        );
+    }
+    // Without a declaration, keep the grammar's original type argument
+    // or index interpretation even when adding the block changes it.
+    let text = format!("{CONTROL_HEADER}if Unknown[flag.¦]\n}}");
+    let results = control_items(&mut engine, &path, &text, "flag", true);
+    assert_labels(&results, &["Flag", "FlagSet"], &[]);
+    let text = format!("{CONTROL_HEADER}if !Unknown[flag.In¦]()\n}}");
+    let results = control_items(&mut engine, &path, &text, "flag", false);
+    assert_labels(&results, &["Int", "IntVar"], &[]);
+}
+
+#[test]
+fn incomplete_control_header_resolves_shadowed_builtins() {
+    let (_project, mut engine, path) = control_engine();
+    for name in ["make", "new"] {
+        let binding = format!("{name} := func(any) bool {{ return true }}");
+        for statement in [
+            format!("if {binding}; {name}(flag.In¦)"),
+            format!("{binding}; if !{name}(flag.In¦) {{}}"),
+            format!("{binding}; if true && {name}(flag.In¦)"),
+        ] {
+            let text = format!("{CONTROL_HEADER}{statement}\n}}");
+            let results = control_items(&mut engine, &path, &text, "flag", false);
+            assert_labels(&results, &["Int", "IntVar"], &[]);
+        }
+        let text = format!("{CONTROL_HEADER}if !{name}(flag.¦)\n}}");
+        let results = control_items(&mut engine, &path, &text, "flag", true);
+        assert_labels(&results, &["Flag", "FlagSet"], &[]);
+    }
+}
+
+#[test]
+fn incomplete_control_header_switch_guard_requires_a_value() {
+    let (_project, mut engine, path) = control_engine();
+    for head in ["switch", "switch x := mk();"] {
+        let text = format!("{CONTROL_HEADER}{head} flag.¦\n}}");
+        let results = control_items(&mut engine, &path, &text, "flag", false);
+        assert_labels(&results, &["Int", "IntVar"], &["(type)"]);
+    }
+    for statement in ["switch v.¦", "switch flag := v; flag.¦", "switch v.¦ {}"] {
+        let text = format!("{CONTROL_HEADER}{statement}\n}}");
+        assert_labels(&complete(&mut engine, &path, &text), &["(type)"], &["Int"]);
+    }
+}
+
+#[test]
+fn incomplete_control_header_compound_expressions_and_for_slots() {
+    let (_project, mut engine, path) = control_engine();
+    let text = format!("{CONTROL_HEADER}if (flag.In¦");
+    assert_labels(
+        &control_items(&mut engine, &path, &text, "flag", false),
+        &["Int", "IntVar"],
+        &[],
+    );
+    for statement in [
+        "if !flag.In¦",
+        "if a && flag.In¦",
+        "if a || flag.In¦",
+        "if (flag.In¦",
+        "if (flag.In¦)",
+        "if a &&\n    flag.In¦",
+        "if \"if\" != \"\" && flag.In¦",
+        "if x := mk(); !x.In¦",
+        "if x := mk(); x.In¦ == true",
+        "for i := 0; i < flag.In¦",
+        "for i := 0; i < 10; flag.In¦",
+        "for ; flag.In¦",
+        "for x := mk(); !x.In¦",
+        "for x := mk(); true; x.In¦",
+    ] {
+        let text = format!("{CONTROL_HEADER}{statement}\n}}");
+        let local = statement.contains("x.In");
+        let results = control_items(
+            &mut engine,
+            &path,
+            &text,
+            if local { "x" } else { "flag" },
+            false,
+        );
+        let expected = if local { "Inspect" } else { "Int" };
+        assert!(
+            labels(&results).contains(&expected),
+            "{statement}\n{:?}",
+            labels(&results)
+        );
+        let mut snapshot = engine.snapshot();
+        let document = snapshot.document(&path).unwrap().unwrap();
+        let probe = Probe::new(&document, snapshot.parser(), marked(&text).1, None, None)
+            .unwrap()
+            .unwrap();
+        let source = probe.source(&document);
+        assert!(
+            cursor::ancestors(probe.anchor(source))
+                .any(|n| matches!(n.kind(), "if_statement" | "for_statement") && !n.has_error()),
+            "{statement}\n{}\n{}",
+            source.text,
+            source.tree.root_node().to_sexp()
+        );
+    }
+}
+
+#[test]
+fn incomplete_control_header_maps_two_insertions_and_eof_closer() {
+    let (_project, mut engine, path) = control_engine();
+    let text =
+        format!("{CONTROL_HEADER}/*🙂*/ x := mk(); switch x := x.In¦spect() {{ println(1) }}");
+    let results = control_items(&mut engine, &path, &text, "x", false);
+    let (buffer, position) = marked(&text);
+    assert_eq!(apply(&buffer, item(&results, "Inspect")), buffer);
+    let mut snapshot = engine.snapshot();
+    let document = snapshot.document(&path).unwrap().unwrap();
+    let probe = Probe::new(&document, snapshot.parser(), position, None, None)
+        .unwrap()
+        .unwrap();
+    let source = probe.source(&document);
+    let repaired = &source.text;
+    assert!(
+        repaired.ends_with("(); {default:  println(1) }}"),
+        "{repaired}"
+    );
+    for token in ["()", "{", "println(1)", " }"] {
+        let start = repaired.rfind(token).unwrap();
+        let original = buffer.rfind(token).unwrap();
+        assert_eq!(
+            probe.original_range(&document, start..start + token.len()),
+            Some(document.byte_range(original..original + token.len())),
+            "{token}"
+        );
+    }
+    for token in [";", "default: ", "}}"] {
+        let offset = repaired.rfind(token).unwrap();
+        assert_eq!(
+            probe.original_range(&document, offset..offset + token.len()),
+            None
+        );
+        assert_eq!(
+            probe.original_range(&document, offset - 1..offset + token.len()),
+            None
+        );
+    }
+    let end = repaired.len();
+    let emoji = repaired.find('🙂').unwrap();
+    for range in [
+        end - 1..end,
+        end..end + 1,
+        end..end - 1,
+        emoji..emoji + 1,
+        0..usize::MAX,
+    ] {
+        assert_eq!(probe.original_range(&document, range), None);
+    }
+}
+
+#[test]
+fn incomplete_control_header_does_not_duplicate_switch_clauses() {
+    let (_project, mut engine, path) = control_engine();
+    for body in [
+        "println(1); default:",
+        "println(1); case true:",
+        "case true: println(1); default:",
+    ] {
+        let text = format!("{CONTROL_HEADER}switch x := flag.In¦ {{ {body} }}\n}}");
+        let results = control_items(&mut engine, &path, &text, "flag", false);
+        assert_labels(&results, &["Int", "IntVar"], &[]);
+        let mut snapshot = engine.snapshot();
+        let document = snapshot.document(&path).unwrap().unwrap();
+        let probe = Probe::new(&document, snapshot.parser(), marked(&text).1, None, None)
+            .unwrap()
+            .unwrap();
+        let source = probe.source(&document);
+        assert_eq!(
+            source.text.matches("default:").count(),
+            body.matches("default:").count(),
+            "{}",
+            source.text
+        );
+        let control = cursor::ancestors(probe.anchor(source))
+            .find(|n| n.kind() == "expression_switch_statement")
+            .unwrap();
+        let clauses: Vec<_> = control
+            .named_children(&mut control.walk())
+            .filter(|n| matches!(n.kind(), "expression_case" | "default_case"))
+            .collect();
+        assert_eq!(clauses.len(), 2, "{}", source.text);
+        let first = clauses[0];
+        let original_label = body.rsplit_once("; ").unwrap().1;
+        let assert_original = |node: tree_sitter::Node<'_>, token: &str| {
+            let offset = document.text().rfind(token).unwrap();
+            assert_eq!(node_text(node, &source.text), token);
+            assert_eq!(
+                probe.original_range(&document, node.byte_range()),
+                Some(document.byte_range(offset..offset + token.len()))
+            );
+        };
+        assert_original(clauses[1], original_label);
+        let statements = first
+            .named_children(&mut first.walk())
+            .find(|n| n.kind() == "statement_list")
+            .unwrap();
+        assert_original(statements.named_child(0).unwrap(), "println(1)");
+        let value = first.child_by_field_name("value").unwrap();
+        if body.starts_with("println") {
+            assert_eq!(node_text(value, &source.text), "false");
+            let label = first.start_byte()..first.start_byte() + "case false: ".len();
+            assert_eq!(&source.text[label.clone()], "case false: ");
+            assert_eq!(probe.original_range(&document, label), None);
+            assert_eq!(probe.original_range(&document, value.byte_range()), None);
+        } else {
+            assert_original(value, "true");
+        }
+    }
+}
+
+#[test]
+fn incomplete_control_header_limits_scanning_and_checks_cancellation() {
+    let (_project, mut engine, path) = control_engine();
+    for (count, end, stop) in [
+        (4096, "F[flag.Flag¦]() {}", None),
+        (4096, "flag.In¦", None),
+        (512, "flag.In¦", None),
+        (512, "flag.In¦", Some(12)),
+    ] {
+        let text = format!("{CONTROL_HEADER}if {}{end}\n}}", "/*c*/ ".repeat(count));
+        let (_, position) = open(&mut engine, &path, &text, 1);
+        let mut snapshot = engine.snapshot();
+        let document = snapshot.document(&path).unwrap().unwrap();
+        let visits = Arc::new(AtomicUsize::new(0));
+        let steps = visits.clone();
+        let trace = Trace::with_hook(
+            None,
+            path.clone(),
+            Arc::new(move |_, phase, cancelled| {
+                if phase == "header_token" {
+                    let n = steps.fetch_add(1, Ordering::Relaxed) + 1;
+                    if Some(n) == stop {
+                        cancelled.store(true, Ordering::Relaxed);
+                    }
+                }
+            }),
+        );
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        cursor::PROBE_PARSES.set(0);
+        let result = Probe::new(
+            &document,
+            snapshot.parser(),
+            position,
+            Some(&trace),
+            Some(&cancelled),
+        );
+        let steps = visits.load(Ordering::Relaxed);
+        assert!(steps <= cursor::HEADER_STEPS);
+        if let Some(stop) = stop {
+            assert!(result.is_err());
+            assert_eq!(steps, stop);
+        } else {
+            let probe = result.unwrap().unwrap();
+            if end.ends_with("{}") {
+                assert_eq!(steps, 0);
+                assert_eq!(cursor::PROBE_PARSES.get(), 0);
+            } else {
+                assert_eq!(cursor::PROBE_PARSES.get(), 1);
+                assert!(
+                    !probe
+                        .source(&document)
+                        .text
+                        .contains("__rs_gopls_completion__ {}")
+                );
+                if count == 512 {
+                    assert_eq!(steps, cursor::HEADER_STEPS);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn incomplete_control_header_resolves_qualified_generics_and_index_operands() {
+    let (_project, mut engine, path) = control_engine_with_imports(
+        concat!(
+            "import \"flag\"\n",
+            "type Dict = map[*flag.FlagSet]func() bool\n",
+            "type Holder struct { Call Dict; Bool map[*flag.FlagSet]bool }\n",
+            "func (h Holder) Table() Dict { return h.Call }",
+        ),
+        &[
+            (
+                "cmp",
+                "func Or[T comparable](vals ...T) T { return vals[0] }",
+            ),
+            ("slices", "func Clone[S ~[]E, E any](s S) S { return s }"),
+            ("sync/atomic", "type Pointer[T any] struct{}"),
+        ],
+    );
+    let header = CONTROL_HEADER
+        .replace(
+            "import \"flag\"",
+            "import (\"flag\"; \"cmp\"; \"slices\"; \"sync/atomic\")",
+        )
+        .replace("func use(", "func use(h Holder, ");
+    let caps = CompletionClientCapabilities {
+        snippet_support: true,
+        ..Default::default()
+    };
+    for block in ["", " {}"] {
+        for before in [
+            "if cmp.Or",
+            "switch cmp.Or",
+            "if slices.Clone",
+            "if atomic.Pointer",
+            "if (cmp.Or)",
+        ] {
+            for (prefix, label) in [("", "Flag"), ("In", "ErrorHandling")] {
+                let start = format!("{header}{before}[flag.");
+                let end = format!("](){block}\n}}");
+                let text = format!("{start}{prefix}¦{end}");
+                let (buffer, position) = open(&mut engine, &path, &text, 1);
+                let results = items(&mut engine, &path, position, &caps);
+                assert_labels(&results, &[label], &["Int", "IntVar", "CommandLine"]);
+                assert_eq!(edit(item(&results, label)).new_text, label, "{text}");
+                assert_eq!(
+                    apply(&buffer, item(&results, label)),
+                    format!("{start}{label}{end}")
+                );
+            }
+        }
+        for (operand, call) in [
+            ("h.Bool", ""),
+            ("h.Call", "()"),
+            ("h.Table()", "()"),
+            ("(h.Call)", "()"),
+            ("(h.Table())", "()"),
+        ] {
+            let text = format!("{header}if {operand}[flag.Com¦]{call}{block}\n}}");
+            let results = control_items(&mut engine, &path, &text, "flag", false);
+            assert!(
+                labels(&results).contains(&"CommandLine"),
+                "{text}\n{:?}",
+                labels(&results)
+            );
+            assert_eq!(
+                apply(&marked(&text).0, item(&results, "CommandLine")),
+                text.replace("Com¦", "CommandLine")
+            );
+        }
+    }
+}
+
+#[test]
+fn incomplete_control_header_keeps_shadowing_across_calls_and_following_statements() {
+    let (_project, mut engine, path) = control_engine();
+    for (expression, tail) in [
+        ("flag.In¦ == true", "\nnext := mk()"),
+        ("flag.In¦ == true", "\nprintln(1)"),
+        ("flag.In¦ == true", " // keep\r\nnext := mk()"),
+        ("len(flag.In¦) > 0", ""),
+        ("len(flag.In¦) > 0", "\nprintln(1)"),
+        ("check(1, len(flag.In¦))", ""),
+    ] {
+        for block in ["", " {}"] {
+            let text = format!("{CONTROL_HEADER}if flag := mk(); {expression}{block}{tail}\n}}");
+            let results = control_items(&mut engine, &path, &text, "flag", false);
+            assert_labels(
+                &results,
+                &["Index", "Inputs", "Inspect"],
+                &["Int", "IntVar", "ErrorHandling"],
+            );
+            let (buffer, position) = marked(&text);
+            assert_eq!(
+                apply(&buffer, item(&results, "Index")),
+                text.replace("In¦", "Index")
+            );
+            let mut snapshot = engine.snapshot();
+            let document = snapshot.document(&path).unwrap().unwrap();
+            let probe = Probe::new(&document, snapshot.parser(), position, None, None)
+                .unwrap()
+                .unwrap();
+            let source = probe.source(&document);
+            let control = cursor::ancestors(probe.anchor(source))
+                .find(|n| n.kind() == "if_statement")
+                .unwrap();
+            assert!(
+                !control
+                    .child_by_field_name("condition")
+                    .unwrap()
+                    .has_error()
+            );
+            if let Some((_, next)) = tail.split_once('\n') {
+                let list = control.parent().unwrap();
+                let statement = list
+                    .named_children(&mut list.walk())
+                    .find(|n| node_text(*n, &source.text) == next)
+                    .unwrap();
+                assert!(statement.start_byte() >= control.end_byte());
+                let offset = buffer.rfind(next).unwrap();
+                assert_eq!(
+                    probe.original_range(&document, statement.byte_range()),
+                    Some(document.byte_range(offset..offset + next.len()))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn incomplete_control_header_ends_before_sibling_clauses() {
+    let (_project, mut engine, path) = control_engine();
+    for (outer, next, expected) in [
+        ("switch { case true:", "default:", "default_case"),
+        ("switch { case true:", "case false:", "expression_case"),
+        ("switch v.(type) { case int:", "case string:", "type_case"),
+        ("select { case <-ch:", "default:", "default_case"),
+        ("select { case <-ch:", "case <-ch:", "communication_case"),
+    ] {
+        for block in ["", " {}"] {
+            let text = format!("{CONTROL_HEADER}{outer} if x := mk(); x.In¦{block}\n{next} }}\n}}");
+            let results = control_items(&mut engine, &path, &text, "x", false);
+            assert_labels(
+                &results,
+                &["Index", "Inputs", "Inspect"],
+                &["Int", "IntVar"],
+            );
+            let (buffer, position) = marked(&text);
+            assert_eq!(
+                apply(&buffer, item(&results, "Index")),
+                text.replace("In¦", "Index")
+            );
+            let mut snapshot = engine.snapshot();
+            let document = snapshot.document(&path).unwrap().unwrap();
+            let probe = Probe::new(&document, snapshot.parser(), position, None, None)
+                .unwrap()
+                .unwrap();
+            let source = probe.source(&document);
+            let control = cursor::ancestors(probe.anchor(source))
+                .find(|n| n.kind() == "if_statement")
+                .unwrap();
+            let current = control.parent().unwrap().parent().unwrap();
+            let sibling = current.next_named_sibling().unwrap();
+            assert_eq!(sibling.kind(), expected);
+            assert_eq!(node_text(sibling, &source.text), next);
+            let at = buffer.rfind(next).unwrap();
+            assert_eq!(
+                probe.original_range(&document, sibling.byte_range()),
+                Some(document.byte_range(at..at + next.len()))
+            );
+        }
+    }
+}
+
 fn budget_exports(package: &str, prefix: &str, count: usize) -> String {
     use std::fmt::Write;
 
