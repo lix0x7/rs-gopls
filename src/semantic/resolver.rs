@@ -2266,6 +2266,19 @@ impl<'w> Resolver<'w, '_> {
             self.check_cancelled()?;
             if let Some(argument) = self.type_argument(caller, source, argument)? {
                 actual.push(Some(argument));
+            } else if matches!(argument.kind(), "identifier" | "type_identifier")
+                && let Some(binding) = lexical_binding_cancellable(
+                    argument,
+                    node_text(argument, &source.text),
+                    &source.text,
+                    self.indexes.cancelled,
+                )
+                && binding.name.parent().is_some_and(|owner| {
+                    matches!(owner.kind(), "type_parameter_declaration" | "type_elem")
+                })
+            {
+                // 类型参数尚未具体化时保留实参位置，仍可根据外层类型查找方法。
+                actual.push(None);
             } else {
                 return Ok(None);
             }
@@ -4210,6 +4223,48 @@ mod enumeration_tests {
                     .is_none()
             );
         });
+    }
+
+    #[test]
+    fn method_expressions_with_lexical_type_arguments() {
+        with_resolver(
+            concat!(
+                "package sample\n",
+                "type Box[T any] struct{}\n",
+                "func (*Box[T]) Run() {}\n",
+                "func (Box[T]) Read() {}\n",
+                "func use[P any]() { _ = (*Box[P]).Run; _ = Box[P].Read }\n",
+                "func (Box[U]) check() { _ = (*Box[U]).Run }\n",
+                "func bad() { _ = (*Box[Missing]).Run; _ = Box[int].Run }\n",
+                "func shadow[P any]() { { P := 1; _ = (*Box[P]).Run } }\n",
+            ),
+            |resolver, package, document| {
+                for (expr, method, valid) in [
+                    ("(*Box[P])", "Run", true),
+                    ("Box[P]", "Read", true),
+                    ("(*Box[U])", "Run", true),
+                    ("(*Box[Missing])", "Run", false),
+                    ("Box[int]", "Run", false),
+                    ("(*Box[P])", "Run", false),
+                ] {
+                    let spelling = format!("{expr}.{method}");
+                    let start = if valid {
+                        document.text().find(&spelling)
+                    } else {
+                        document.text().rfind(&spelling)
+                    }
+                    .unwrap();
+                    let receiver = document
+                        .root_node()
+                        .named_descendant_for_byte_range(start, start + expr.len())
+                        .unwrap();
+                    let resolved = resolver
+                        .selector(package, document.indexed(), receiver, method, 0)
+                        .unwrap();
+                    assert_eq!(resolved.is_some(), valid, "{spelling}");
+                }
+            },
+        );
     }
 
     #[test]
