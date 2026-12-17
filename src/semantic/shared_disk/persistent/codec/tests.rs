@@ -219,6 +219,98 @@ fn file_round_trip_preserves_core_declarations_and_completion_metadata_without_d
 }
 
 #[test]
+fn file_stub_rejects_legacy_comment_names_and_inconsistent_outlines() {
+    let path = Path::new("main.go");
+    let text = "package /*comment*/ main\nfunc f() {}\n";
+    let (mut core, mut outline) = collect_file(path, text);
+    assert!(core.summary.is_some());
+    let decode = |core: &SharedDeclarations, outline: &DiagnosticOutline| {
+        let bytes = encode_file(core, outline).unwrap();
+        decode_file(&bytes, text.len() as u64)
+    };
+    let (restored, names) = decode(&core, &outline).unwrap();
+    assert_eq!(restored.index.package_name.as_deref(), Some("main"));
+    assert_eq!(names.package, restored.index.package_name);
+
+    // Earlier writers took named_child(0) even when it was a comment.
+    // The declaration summary still matches the original source bytes.
+    for (index_name, outline_name) in [
+        ("/*comment*/", "main"),
+        ("/*comment*/", "/*comment*/"),
+        ("other", "main"),
+        ("_", "_"),
+        ("123", "123"),
+        ("func", "func"),
+    ] {
+        Arc::get_mut(&mut core.index).unwrap().package_name = Some(index_name.into());
+        outline.package = Some(outline_name.into());
+        assert!(
+            decode(&core, &outline).is_none(),
+            "{index_name} / {outline_name}"
+        );
+    }
+
+    let unicode = "package /*comment*/ 示例٢\n";
+    let (core, outline) = collect_file(path, unicode);
+    let bytes = encode_file(&core, &outline).unwrap();
+    let (restored, _) = decode_file(&bytes, unicode.len() as u64).unwrap();
+    assert_eq!(restored.index.package_name.as_deref(), Some("示例٢"));
+}
+
+#[test]
+fn restart_rebuilds_a_file_stub_with_a_comment_as_its_package_name() {
+    use crate::semantic::index::text_fingerprint;
+    use crate::semantic::shared_disk::{SharedDiskCache, tests::parser};
+    use crate::test_support::TestProject;
+    use crate::workspace::path_key;
+
+    let project = TestProject::new();
+    let text = "package /*comment*/ main\nfunc f() {}\n";
+    let path = project.write("main.go", text);
+    let toolchain = [23; 32];
+    let restart = || SharedDiskCache::with_test_stubs(project.root.join("stubs"), toolchain);
+    let writer = restart();
+    let (mut core, outline) = collect_file(&path, text);
+    Arc::get_mut(&mut core.index).unwrap().package_name = Some("/*comment*/".into());
+    let legacy = encode_file(&core, &outline).unwrap();
+    writer.offer_file_stub(
+        path.clone(),
+        path_key(&path),
+        text_fingerprint(text),
+        None,
+        Arc::new(text.into()),
+        Arc::new(core),
+        true,
+    );
+    assert!(writer.flush_test_stubs());
+    let locator = super::super::file_locator(toolchain, &path_key(&path));
+    let stored = writer
+        .file_store()
+        .unwrap()
+        .read(RecordKind::File, locator, |_, body| Some(body == legacy));
+    assert_eq!(stored, Some(true));
+    drop(writer);
+
+    let reader = restart();
+    assert!(reader.load_file_stub(&path, None).unwrap().is_none());
+    let rebuilt = reader
+        .load_declarations(&mut parser(), &path, None, None, None)
+        .unwrap();
+    assert_eq!(
+        rebuilt.declarations.index.package_name.as_deref(),
+        Some("main")
+    );
+    assert!(reader.flush_test_stubs());
+    drop(reader);
+
+    let restored = restart().load_file_stub(&path, None).unwrap().unwrap();
+    assert_eq!(
+        restored.declarations.index.package_name.as_deref(),
+        Some("main")
+    );
+}
+
+#[test]
 fn package_round_trip_preserves_candidate_and_diagnostic_order() {
     let inputs = [
         (

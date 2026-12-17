@@ -580,9 +580,7 @@ impl<'a> OutlineCollector<'a> {
         match node.kind() {
             "package_clause" => {
                 if outline.package.is_none() {
-                    outline.package = only_named_child(node)
-                        .and_then(|name| self.name(name))
-                        .map(str::to_owned);
+                    outline.package = package_clause_name(node, self.text).map(str::to_owned);
                 }
             }
             "const_declaration" | "var_declaration" | "type_declaration" => {
@@ -1638,6 +1636,19 @@ pub(crate) fn unparenthesized_type(mut node: Node<'_>) -> Option<Node<'_>> {
         node = only_named_child(node)?;
     }
     Some(node)
+}
+
+pub(crate) fn package_identifier(clause: Node<'_>) -> Option<Node<'_>> {
+    if clause.kind() != "package_clause" || clause.has_error() {
+        return None;
+    }
+    only_named_child(clause)
+        .filter(|name| name.kind() == "package_identifier" && !name.is_missing())
+}
+
+pub(crate) fn package_clause_name<'a>(clause: Node<'_>, text: &'a str) -> Option<&'a str> {
+    let name = node_text(package_identifier(clause)?, text);
+    (!matches!(name, "" | "_")).then_some(name)
 }
 
 pub(crate) fn only_named_child(node: Node<'_>) -> Option<Node<'_>> {

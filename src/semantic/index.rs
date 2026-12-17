@@ -727,13 +727,8 @@ pub(super) fn draft_package<'w>(workspace: &'w Workspace, source: &Source) -> Op
     }
     let mut cursor = source.tree.root_node().walk();
     for node in source.tree.root_node().named_children(&mut cursor) {
-        if node.kind() == "package_clause" {
-            let name = node.named_child(0)?;
-            return workspace.package_of_draft(
-                &source.path,
-                node_text(name, &source.text),
-                test_stem.is_some(),
-            );
+        if let Some(name) = symbols::package_clause_name(node, &source.text) {
+            return workspace.package_of_draft(&source.path, name, test_stem.is_some());
         }
         if node.kind() == "comment"
             && node_text(node, &source.text)

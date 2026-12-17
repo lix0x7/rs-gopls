@@ -72,11 +72,11 @@ pub(super) fn analyze(
         .reparse_if_cropped(snapshot.parser(), cancelled)?
         .map(|source| document.with_reparsed_overlay(source));
     let document = full.as_ref().unwrap_or(document);
-    let mut items = timed(stages, Stage::Syntax, || {
+    let syntax = timed(stages, Stage::Syntax, || {
         syntax::collect_syntax_diagnostics(document, cancelled)
     })?;
     let Some(view) = diagnostics_view(snapshot, document) else {
-        return Ok(DiagnosticReport::new(key, items, true));
+        return Ok(DiagnosticReport::new(key, syntax.into_items(), true));
     };
     let graph = view.graph;
     let group_id = view.group_id;
@@ -86,10 +86,10 @@ pub(super) fn analyze(
             document,
             view.package,
             group_id,
-            &items,
-            DiagnosticStage::Stage2,
+            &syntax.parser,
         )
     });
+    let mut items = syntax.into_items();
     if syntax::has_reliable_declarations(document.root_node(), cancelled)?
         && let Some(package) = view.package
         && super::completion::render::package_name(document.indexed()) == Some(package.name())
@@ -162,24 +162,24 @@ pub(super) fn analyze_stage1(
     stages: &mut Option<Stages>,
 ) -> Result<DiagnosticReport> {
     checkpoint(cancelled)?;
-    let mut items = timed(stages, Stage::Syntax, || {
+    let syntax = timed(stages, Stage::Syntax, || {
         syntax::collect_syntax_diagnostics(document, cancelled)
     })?;
     let mut context = ContextCompleteness::Partial;
     let view = diagnostics_view(snapshot, document);
-    if let Some(view) = &view {
-        let package_errors = timed(stages, Stage::PackageErrors, || {
+    let package_errors = view.as_ref().map(|view| {
+        timed(stages, Stage::PackageErrors, || {
             package_errors::collect_package_errors(
                 view.graph,
                 document,
                 view.package,
                 view.group_id,
-                &items,
-                DiagnosticStage::Stage1,
+                &syntax.parser,
             )
-        });
-        items.extend(package_errors);
-    }
+        })
+    });
+    let mut items = syntax.into_items();
+    items.extend(package_errors.into_iter().flatten());
     if let Some(view) = view
         && let Some(package) = view.package
         && let Some(summaries) = timed(stages, Stage::Declarations, || {

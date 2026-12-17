@@ -249,6 +249,12 @@ impl DiagnosticItem {
         }
     }
 
+    pub(super) fn overlaps(&self, range: Range) -> bool {
+        // Empty ranges represent cursor positions or missing tokens.
+        range.start == self.range.start
+            || (range.start < self.range.end && self.range.start < range.end)
+    }
+
     pub(crate) fn to_lsp(&self) -> Diagnostic {
         let severity = match self.severity {
             DiagnosticSeverity::Error => lsp_types::DiagnosticSeverity::ERROR,
@@ -412,11 +418,7 @@ impl DiagnosticReport {
     }
 
     pub(crate) fn items_overlapping(&self, range: Range) -> impl Iterator<Item = &DiagnosticItem> {
-        self.items.iter().filter(move |item| {
-            // Empty ranges represent cursor positions or missing tokens.
-            range.start == item.range.start
-                || (range.start < item.range.end && item.range.start < range.end)
-        })
+        self.items.iter().filter(move |item| item.overlaps(range))
     }
 }
 
