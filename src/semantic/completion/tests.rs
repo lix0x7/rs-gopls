@@ -2085,6 +2085,24 @@ fn type_positions_filter_values_and_receivers_filter_interfaces_and_pointer_type
 }
 
 #[test]
+fn untyped_string_arguments_preserve_named_generic_methods() {
+    let (_project, mut engine, path) = engine();
+    for call in [r#"id[K]("x")"#, r#"pick(k, "x")"#] {
+        let text = format!(
+            r#"package sample
+type K string
+func (k K) Label() string {{ return string(k) }}
+func id[T any](v T) T {{ return v }}
+func pick[T any](x, y T) T {{ return x }}
+func f(k K) {{ a := {call}; _ = a.¦ }}
+"#
+        );
+        let items = complete(&mut engine, &path, &text);
+        assert!(labels(&items).contains(&"Label"), "{call}: {items:?}");
+    }
+}
+
+#[test]
 fn selectors_apply_generic_types_pointer_and_method_expression_rules() {
     let (_project, mut engine, path) = engine();
     let header = concat!(

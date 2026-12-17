@@ -9,6 +9,7 @@ pub(in crate::semantic::diagnostics) struct Operations<'w> {
     // A tree-sitter node id is unique within this document's tree. Cache
     // the raw result, including failures, before applying a destination type.
     expressions: HashMap<usize, (usize, Operand<'w>)>,
+    pub(super) invalid_values: HashSet<usize>,
     reported_shifts: HashSet<usize>,
 }
 
@@ -153,6 +154,31 @@ impl<'w> Operand<'w> {
 }
 
 impl<'w> Analysis<'_, 'w, '_> {
+    // When a value is already invalid, an outer count mismatch would
+    // describe a consequence of the error rather than an independent fault.
+    pub(super) fn invalid_operation_in(&mut self, values: &[Node<'_>]) -> Result<bool> {
+        for expr in values {
+            if self.invalid_operand(*expr, 0)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn invalid_operand(&mut self, expr: Node<'_>, depth: usize) -> Result<bool> {
+        let node = unparen(expr);
+        if is_call(node) || node.kind() == "index_expression" {
+            // Inference propagates invalidity through conversions and indices.
+            // Re-evaluating the atom here would revisit each conversion input.
+            self.inferred_at(node, depth)?;
+            return Ok(self.operations.invalid_values.contains(&node.id()));
+        }
+        Ok(
+            matches!(node.kind(), "binary_expression" | "unary_expression")
+                && matches!(self.operand(node, depth)?, Invalid),
+        )
+    }
+
     pub(super) fn check_operation(&mut self, node: Node<'_>) -> Result<()> {
         if self.operations.cached(node, 0).is_none() {
             self.operand(node, 0)?;
@@ -275,6 +301,9 @@ impl<'w> Analysis<'_, 'w, '_> {
             // Address, dereference, and receive stay with the resolver.
             _ => self.atom(node, depth)?,
         };
+        if matches!(result, Invalid) {
+            self.operations.invalid_values.insert(node.id());
+        }
         self.operations
             .expressions
             .insert(node.id(), (depth, result.clone()));
@@ -328,7 +357,11 @@ impl<'w> Analysis<'_, 'w, '_> {
             _ => {}
         }
         let Some(ty) = self.inferred_at(node, depth)? else {
-            return Ok(Unknown);
+            return Ok(if self.operations.invalid_values.contains(&node.id()) {
+                Invalid
+            } else {
+                Unknown
+            });
         };
         if ty.type_expression
             || ty.type_parameter_name.is_some()
@@ -667,7 +700,11 @@ impl<'w> Analysis<'_, 'w, '_> {
 
 // distinct_types is intentionally a one-sided proof. For arithmetic we
 // additionally need a positive identity check before propagating a type.
-fn same_scalar<'w>(resolver: &mut Resolver<'w, '_>, a: &Ty<'w>, b: &Ty<'w>) -> Result<bool> {
+pub(super) fn same_scalar<'w>(
+    resolver: &mut Resolver<'w, '_>,
+    a: &Ty<'w>,
+    b: &Ty<'w>,
+) -> Result<bool> {
     let (Some(a), Some(b)) = (
         resolver.resolve_alias(a.clone())?,
         resolver.resolve_alias(b.clone())?,

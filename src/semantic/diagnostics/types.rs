@@ -9,6 +9,7 @@ use crate::semantic::resolver::{
 use crate::semantic::source::{function_at, import_path};
 use crate::symbols::{self, Container, OutlineKind, SymbolKind};
 
+mod indexing;
 mod operations;
 pub(super) use operations::Operations;
 
@@ -160,9 +161,45 @@ impl<'s, 'w> Analysis<'s, 'w, '_> {
 
     fn inferred_uncached(&mut self, node: Node<'_>, depth: usize) -> Result<Option<Ty<'w>>> {
         let name = self.text(node);
+        // A scalar consumer cannot use slot zero of a tuple. Recovery for a
+        // declaration with a sole RHS deliberately still uses that slot.
+        if is_call(node)
+            && let Some(target) = call_target(self, node, depth)?
+        {
+            let invalid = if matches!(target, Call::Conversion)
+                && let [arg] = argument_nodes(node).as_slice()
+            {
+                // The syntax of T(f()) also covers forwarding to a function.
+                // Only a resolved conversion requires one scalar argument.
+                let input = unparen(*arg);
+                (is_call(input)
+                    && call_target(self, input, depth + 1)?
+                        .is_some_and(|call| call.result_count() != 1))
+                    || self.invalid_operand(input, depth + 1)?
+            } else {
+                call_use(node) == CallUse::Single && target.result_count() != 1
+            };
+            if invalid {
+                self.operations.invalid_values.insert(node.id());
+                return Ok(None);
+            }
+        }
         let local = declarations::is_identifier(node)
             .then(|| self.locals.lookup(node, name))
             .flatten();
+        if let Some(binding) = local
+            && binding.result_index == 1
+            && binding.explicit_type.is_none()
+            && let Some(value) = binding.initializer
+            && crate::semantic::resolver::is_second_ok_slot(value)
+            && self.comma_ok(unparen(value), depth + 1)? == Some(true)
+        {
+            let Some(mut ty) = self.resolver.builtin_type(self.package, "bool")? else {
+                return Ok(None);
+            };
+            ty.addressable = true;
+            return Ok(Some(ty));
+        }
         if let Some(local) = local
             && !local.is_type()
             && (local.explicit_type.is_some()
@@ -180,7 +217,16 @@ impl<'s, 'w> Analysis<'s, 'w, '_> {
         {
             return Ok(Some(Ty::named(self.package, default)));
         }
-        if matches!(node.kind(), "index_expression" | "slice_expression")
+        if node.kind() == "index_expression" {
+            match self.index_info(node, depth)? {
+                indexing::Index::Element { ty, .. } => return Ok(Some(ty)),
+                indexing::Index::Invalid(_)
+                | indexing::Index::Unknown
+                | indexing::Index::ReadOnlyString => return Ok(None),
+                indexing::Index::Instantiation => {}
+            }
+        }
+        if node.kind() == "slice_expression"
             && let Some(operand) = node.child_by_field_name("operand")
             && let Some(ty) = self.inferred_at(operand, depth + 1)?
             && !ty.type_expression
@@ -189,9 +235,6 @@ impl<'s, 'w> Analysis<'s, 'w, '_> {
             let Some((container, pointers)) = self.resolver.container(ty.clone())? else {
                 return Ok(None);
             };
-            if node.kind() == "index_expression" {
-                return self.resolver.indexed_element(ty);
-            }
             return Ok(match (container, pointers) {
                 (Container::Slice(_), 0) => Some(ty),
                 (Container::Array { element, .. }, 0 | 1) => Some(Ty::new(
@@ -490,6 +533,7 @@ pub(super) fn requires_check(kind: &str, blank_value: bool) -> bool {
     matches!(
         kind,
         "call_expression"
+            | "index_expression"
             | "binary_expression"
             | "unary_expression"
             | "type_conversion_expression"
@@ -518,6 +562,7 @@ pub(super) fn check(
 ) -> Result<()> {
     match node.kind() {
         "binary_expression" | "unary_expression" => analysis.check_operation(node)?,
+        "index_expression" => analysis.check_index(node)?,
         "call_expression" | "type_conversion_expression" => check_call(analysis, node)?,
         "return_statement" => {
             if let Some(returns) = returns {
@@ -720,9 +765,68 @@ enum Call<'w> {
     NonFunction,
 }
 
+impl Call<'_> {
+    fn result_count(&self) -> usize {
+        match self {
+            Self::Function(sig) => sig.results.len(),
+            Self::Builtin("delete" | "close" | "clear" | "print" | "println" | "panic") => 0,
+            _ => 1,
+        }
+    }
+}
+
+fn is_call(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "call_expression" | "type_conversion_expression"
+    )
+}
+
+#[derive(PartialEq)]
+enum CallUse {
+    Discard,
+    Expand,
+    Single,
+}
+
+// Only the sole expression in an assignment, argument list or return
+// can supply several values. Parentheses and comments do not change this.
+fn call_use(mut call: Node<'_>) -> CallUse {
+    while let Some(parent) = call.parent() {
+        match parent.kind() {
+            "parenthesized_expression" => call = parent,
+            "expression_statement" | "go_statement" | "defer_statement" => return CallUse::Discard,
+            "expression_list" | "argument_list" => {
+                if symbols::only_named_child(parent) == Some(call)
+                    && let Some(owner) = parent.parent()
+                    && match owner.kind() {
+                        "short_var_declaration"
+                        | "var_spec"
+                        | "return_statement"
+                        | "call_expression" => true,
+                        "assignment_statement" => {
+                            token(owner, "=").is_some()
+                                && owner.child_by_field_name("right") == Some(parent)
+                        }
+                        _ => false,
+                    }
+                {
+                    return CallUse::Expand;
+                }
+                break;
+            }
+            // The outer call resolves conversions vs f[T](g()) and fs[i](g()).
+            "type_conversion_expression" => return CallUse::Expand,
+            _ => break,
+        }
+    }
+    CallUse::Single
+}
+
 fn call_target<'w>(
     analysis: &mut Analysis<'_, 'w, '_>,
     call: Node<'_>,
+    depth: usize,
 ) -> Result<Option<Call<'w>>> {
     let (callee, explicit, indexed) = if let Some(function) = call.child_by_field_name("function") {
         (
@@ -758,7 +862,10 @@ fn call_target<'w>(
             return Ok(Some(Call::Builtin(builtin)));
         }
     }
-    let Some(mut ty) = analysis.inferred(callee)? else {
+    let Some(mut ty) = analysis
+        .inferred_at(callee, depth + 1)?
+        .filter(|ty| !sdk_placeholder(ty))
+    else {
         return Ok(None);
     };
     if ty.type_expression {
@@ -801,12 +908,13 @@ fn argument_nodes(call: Node<'_>) -> Vec<Node<'_>> {
 enum Value<'t, 'w> {
     Expression(Node<'t>),
     CallResult(Node<'t>, Option<Ty<'w>>),
+    CommaOk(Node<'t>),
 }
 
 impl<'t, 'w> Value<'t, 'w> {
     fn node(&self) -> Node<'t> {
         match self {
-            Self::Expression(n) | Self::CallResult(n, _) => *n,
+            Self::Expression(n) | Self::CallResult(n, _) | Self::CommaOk(n) => *n,
         }
     }
 
@@ -815,6 +923,12 @@ impl<'t, 'w> Value<'t, 'w> {
             Self::Expression(n) => check_value(analysis, expected, *n),
             Self::CallResult(n, Some(actual)) => check_types(analysis, expected, actual, *n, false),
             Self::CallResult(_, None) => Ok(()),
+            Self::CommaOk(n) => {
+                let Some(ty) = analysis.resolver.builtin_type(analysis.package, "bool")? else {
+                    return Ok(());
+                };
+                check_types(analysis, expected, &ty, *n, true)
+            }
         }
     }
 }
@@ -822,15 +936,21 @@ impl<'t, 'w> Value<'t, 'w> {
 fn supplied<'t, 'w>(
     analysis: &mut Analysis<'_, 'w, '_>,
     values: &[Node<'t>],
+    assignment_lhs: Option<usize>,
 ) -> Result<Option<Vec<Value<'t, 'w>>>> {
-    if let [expr] = values
-        && matches!(
-            unparen(*expr).kind(),
-            "call_expression" | "type_conversion_expression"
-        )
-    {
-        match call_target(analysis, unparen(*expr))? {
-            Some(Call::Function(signature)) if signature.results.len() != 1 => {
+    if let [expr] = values {
+        let inner = unparen(*expr);
+        if is_call(inner) {
+            let Some(target) = call_target(analysis, inner, 0)? else {
+                return Ok(None);
+            };
+            if matches!(target, Call::NonFunction) || target.result_count() == 0 {
+                // The call's own visit reports the cause, never "1 = 0".
+                return Ok(None);
+            }
+            if let Call::Function(signature) = target
+                && signature.results.len() > 1
+            {
                 return Ok(Some(
                     signature
                         .results
@@ -839,20 +959,59 @@ fn supplied<'t, 'w>(
                         .collect(),
                 ));
             }
-            Some(Call::Builtin("delete" | "close" | "clear" | "print" | "println" | "panic")) => {
-                return Ok(Some(vec![]));
+        } else if let Some(count) = assignment_lhs
+            && count > 1
+        {
+            match analysis.comma_ok(inner, 0)? {
+                Some(true) if count == 2 => {
+                    return Ok(Some(vec![Value::Expression(*expr), Value::CommaOk(*expr)]));
+                }
+                None => return Ok(None),
+                _ => {}
             }
-            None | Some(Call::NonFunction) => return Ok(None),
-            _ => {}
         }
     }
+    // In a list every expression occupies one slot. The per-slot operand
+    // check ignores invalid or unknown values without losing its siblings.
     Ok(Some(
         values.iter().copied().map(Value::Expression).collect(),
     ))
 }
 
+fn report_multi_value<'a, 'w: 'a>(
+    analysis: &mut Analysis<'_, 'w, '_>,
+    call: Node<'_>,
+    results: impl IntoIterator<Item = &'a Option<Ty<'w>>>,
+) -> Result<()> {
+    let mut names = Vec::new();
+    for result in results {
+        names.push(match result {
+            Some(ty) => analysis
+                .resolver
+                .type_text(analysis.package, analysis.source, ty)?
+                .unwrap_or_else(|| type_name(ty)),
+            None => "?".into(),
+        });
+    }
+    analysis.error(
+        DiagnosticCode::MultiValueInSingleContext,
+        call,
+        format!(
+            "Multiple-value {} ({}) in single-value context",
+            analysis.text(call),
+            names.join(", ")
+        ),
+    );
+    Ok(())
+}
+
 fn check_call(analysis: &mut Analysis<'_, '_, '_>, call: Node<'_>) -> Result<()> {
-    let Some(target) = call_target(analysis, call)? else {
+    if let Some(ty) = call.child_by_field_name("type").map(unparen)
+        && ty.kind() == "generic_type"
+    {
+        analysis.check_index(ty)?;
+    }
+    let Some(target) = call_target(analysis, call, 0)? else {
         return Ok(());
     };
     let callee = call
@@ -867,11 +1026,36 @@ fn check_call(analysis: &mut Analysis<'_, '_, '_>, call: Node<'_>) -> Result<()>
         );
         return Ok(());
     }
+    if target.result_count() == 0 && call_use(call) != CallUse::Discard {
+        analysis.error(
+            DiagnosticCode::NoValue,
+            call,
+            format!(
+                "{} used as a value, but it returns nothing",
+                analysis.text(call)
+            ),
+        );
+    } else if let Call::Function(sig) = &target
+        && sig.results.len() > 1
+        && call_use(call) == CallUse::Single
+    {
+        report_multi_value(analysis, call, &sig.results)?;
+    }
     let args = argument_nodes(call);
-    let Some(values) = supplied(analysis, &args)? else {
+    let Some(values) = supplied(analysis, &args, None)? else {
         return Ok(());
     };
     let count = values.len();
+    if matches!(target, Call::Conversion)
+        && count > 1
+        && let [arg] = args.as_slice()
+    {
+        let results = values.iter().filter_map(|value| match value {
+            Value::CallResult(_, ty) => Some(ty),
+            _ => None,
+        });
+        return report_multi_value(analysis, unparen(*arg), results);
+    }
     let spread = args.last().is_some_and(|n| n.kind() == "variadic_argument");
     let (min, max) = match &target {
         Call::Function(sig) if sig.variadic && !spread => {
@@ -901,6 +1085,9 @@ fn check_call(analysis: &mut Analysis<'_, '_, '_>, call: Node<'_>) -> Result<()>
     if !(min..=max).contains(&count)
         || matches!(&target, Call::Function(sig) if spread && !sig.variadic)
     {
+        if analysis.invalid_operation_in(&args)? {
+            return Ok(());
+        }
         let expected = if min == max {
             min.to_string()
         } else if max == usize::MAX {
@@ -1005,11 +1192,14 @@ fn check_return(
     if exprs.is_empty() && named {
         return Ok(());
     }
-    let Some(values) = supplied(analysis, &exprs)? else {
+    let Some(values) = supplied(analysis, &exprs, None)? else {
         return Ok(());
     };
     let count = values.len();
     if count != results.len() {
+        if analysis.invalid_operation_in(&exprs)? {
+            return Ok(());
+        }
         analysis.error(
             DiagnosticCode::ReturnArity,
             stmt,
@@ -1066,25 +1256,22 @@ fn check_assignment(
                 })
         })
     };
-    if var && annotation.is_none() && !expressions.iter().any(|v| unparen(*v).kind() == "nil") {
-        for value in expressions {
-            analysis.check_default(value)?;
-        }
-        return Ok(());
-    }
-    // New variables supply only a default type. Calls are checked by the walk.
-    if kind == "short_var_declaration"
-        && let ([name], [value]) = (lhs.as_slice(), expressions.as_slice())
-        && unparen(*value).kind() != "nil"
-        && !existing_binding(analysis, *name)
-    {
-        analysis.check_default(*value)?;
-        return Ok(());
-    }
-    let Some(values) = supplied(analysis, &expressions)? else {
+    let Some(values) = supplied(analysis, &expressions, Some(lhs.len()))? else {
         return Ok(());
     };
     if lhs.len() != values.len() {
+        if analysis.invalid_operation_in(&expressions)? {
+            return Ok(());
+        }
+        analysis.error(
+            DiagnosticCode::AssignmentCountMismatch,
+            node,
+            format!(
+                "Assignment count mismatch: {} = {}",
+                lhs.len(),
+                values.len()
+            ),
+        );
         return Ok(());
     }
     for (name, value) in lhs.into_iter().zip(values) {

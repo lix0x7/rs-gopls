@@ -150,10 +150,8 @@ impl<'w> Resolver<'w, '_> {
             return self.range_type_text(from, source, expression, index, depth);
         }
         if index != 0 {
-            return Ok(
-                (index == 1 && self.has_ok_result(from, source, expression, depth)?)
-                    .then(|| "bool".to_owned()),
-            );
+            // The resolver handles the optional boolean in a two-slot binding.
+            return Ok(None);
         }
         let infer = |resolver: &mut Self, operand| {
             resolver.value_type_text(from, source, operand, 0, depth + 1)
@@ -223,33 +221,6 @@ impl<'w> Resolver<'w, '_> {
                 })
             }
             _ => Ok(None),
-        }
-    }
-
-    fn has_ok_result(
-        &mut self,
-        from: &'w Package,
-        source: &Source,
-        expression: Node<'_>,
-        depth: usize,
-    ) -> Result<bool> {
-        match expression.kind() {
-            "type_assertion_expression" => Ok(true),
-            "unary_expression" => Ok(expression
-                .child_by_field_name("operator")
-                .is_some_and(|op| op.kind() == "<-")),
-            "index_expression" => {
-                if let Some(operand) = expression.child_by_field_name("operand")
-                    && let Some(ty) = self.infer_type(from, source, operand, depth + 1, 0)?
-                {
-                    return Ok(matches!(
-                        self.container(ty)?,
-                        Some((Container::Map { .. }, 0))
-                    ));
-                }
-                Ok(false)
-            }
-            _ => Ok(false),
         }
     }
 

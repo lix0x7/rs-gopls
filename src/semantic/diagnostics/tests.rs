@@ -12,6 +12,7 @@ use DiagnosticCode::*;
 
 mod caches;
 mod drafts;
+mod multi_value;
 mod operations;
 
 fn analyze_file(engine: &mut Engine, path: &Path) -> DiagnosticReport {
