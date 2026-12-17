@@ -1,7 +1,7 @@
 <idea-plugin>
   <id>local.rsgopls.idea</id>
   <name>Go via rs-gopls</name>
-  <version>0.1.1.4</version>
+  <version>0.1.1.5</version>
   <vendor>Local build</vendor>
   <description>Go navigation, completion, diagnostics and formatting through rs-gopls. Requires macOS arm64 and Go on PATH.</description>
   <idea-version since-build="263" until-build="263.*"/>
@@ -10,6 +10,7 @@
   <incompatible-with>org.jetbrains.plugins.go</incompatible-with>
   <extensions defaultExtensionNs="com.intellij">
     <editorFactoryListener implementation="local.rsgopls.GoNavigation"/>
+    <testSourcesFilter implementation="local.rsgopls.GoTestSourcesFilter"/>
   </extensions>
   <extensions defaultExtensionNs="com.redhat.devtools.lsp4ij">
     <server id="local.rs-gopls" name="rs-gopls" factoryClass="local.rsgopls.GoServerFactory"/>
