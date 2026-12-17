@@ -483,6 +483,34 @@ pub(super) fn check_assignable(analysis: &mut Analysis<'_, '_, '_>, node: Node<'
     };
     for operand in operands {
         let operand = unparen(operand);
+        let unwritable = match operand.kind() {
+            "index_expression" => analysis.unwritable_index(operand)?,
+            "call_expression" | "type_conversion_expression" => {
+                // The parser can include a leading dereference in a
+                // conversion, as in *(*[]byte)(p) = src.
+                analysis
+                    .inferred(operand)?
+                    .is_some_and(|ty| !ty.addressable)
+            }
+            "composite_literal"
+            | "func_literal"
+            | "type_assertion_expression"
+            | "int_literal"
+            | "float_literal"
+            | "imaginary_literal"
+            | "rune_literal"
+            | "interpreted_string_literal"
+            | "raw_string_literal" => true,
+            _ => false,
+        };
+        if unwritable {
+            analysis.error(
+                DiagnosticCode::NotAssignable,
+                operand,
+                format!("Cannot assign to {}", analysis.text(operand)),
+            );
+            continue;
+        }
         let name = analysis.text(operand);
         let constant = if is_identifier(operand) {
             if let Some(local) = analysis.locals.lookup(operand, name) {

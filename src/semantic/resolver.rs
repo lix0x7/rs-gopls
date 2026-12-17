@@ -1535,6 +1535,7 @@ impl<'w> Resolver<'w, '_> {
                         Vec::new()
                     },
                     embedded: shape.embedded.clone(),
+                    has_type_terms: shape.has_type_terms,
                     ..TypeDetails::default()
                 },
                 substitutions.clone(),
@@ -1633,6 +1634,16 @@ impl<'w> Resolver<'w, '_> {
 
     pub(super) fn has_symbol(&mut self, package: &'w Package, name: &str) -> Result<bool> {
         self.project_symbol(package, name, None, |symbol| symbol.is_some())
+    }
+
+    // Predeclared names are represented in the caller's package. Never
+    // synthesize a result using a package declaration with the same name.
+    pub(super) fn builtin_type(
+        &mut self,
+        package: &'w Package,
+        name: &str,
+    ) -> Result<Option<TypeIdentity<'w>>> {
+        Ok((!self.has_symbol(package, name)?).then(|| TypeIdentity::named(package, name)))
     }
 
     fn project_symbol<T>(
@@ -1804,6 +1815,12 @@ impl<'w> Resolver<'w, '_> {
         depth: usize,
         result_index: usize,
     ) -> Result<Option<TypeIdentity<'w>>> {
+        if expression.kind() == "parenthesized_expression" {
+            return match symbols::only_named_child(expression) {
+                Some(inner) => self.infer_type(from, source, inner, depth + 1, result_index),
+                None => Ok(None),
+            };
+        }
         if expression.kind() == "call_expression" {
             return self.call_result(from, source, expression, depth + 1, result_index);
         }
@@ -1836,6 +1853,29 @@ impl<'w> Resolver<'w, '_> {
                 _ => None,
             });
         }
+        if result_index == 1 && is_second_ok_slot(expression) {
+            let ok = match expression.kind() {
+                "type_assertion_expression" => true,
+                "unary_expression" => expression
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "<-"),
+                "index_expression" => {
+                    let Some(operand) = expression.child_by_field_name("operand") else {
+                        return Ok(None);
+                    };
+                    let Some(ty) = self.infer_type(from, source, operand, depth + 1, 0)? else {
+                        return Ok(None);
+                    };
+                    matches!(self.container(ty)?, Some((Container::Map { .. }, 0)))
+                }
+                _ => false,
+            };
+            return if ok {
+                self.builtin_type(from, "bool")
+            } else {
+                Ok(None)
+            };
+        }
         if result_index != 0 {
             return Ok(None);
         }
@@ -1866,6 +1906,11 @@ impl<'w> Resolver<'w, '_> {
                 let Some(operand) = expression.child_by_field_name("operand") else {
                     return Ok(None);
                 };
+                if expression.kind() == "index_expression"
+                    && untyped_default(operand) == Some("string")
+                {
+                    return self.string_byte(from);
+                }
                 let Some(ty) = self.infer_type(from, source, operand, depth + 1, 0)? else {
                     return Ok(None);
                 };
@@ -1918,10 +1963,6 @@ impl<'w> Resolver<'w, '_> {
                     self.specialize_function(from, source, ty, arguments)
                 }
             }
-            "parenthesized_expression" => match expression.named_child(0) {
-                Some(inner) => self.infer_type(from, source, inner, depth + 1, 0),
-                None => Ok(None),
-            },
             "unary_expression" => {
                 let (Some(operator), Some(operand)) = (
                     expression.child_by_field_name("operator"),
@@ -2032,7 +2073,17 @@ impl<'w> Resolver<'w, '_> {
         } else if let Some(ty) = binding.explicit_type {
             self.source_type_checked(from, source, ty)?
         } else if let Some(initializer) = binding.initializer {
-            self.infer_type(from, source, initializer, depth + 1, binding.result_index)?
+            if owner.is_some_and(|n| n.kind() == "const_spec") {
+                self.infer_type(from, source, initializer, depth + 1, binding.result_index)?
+            } else {
+                self.variable_initializer(
+                    from,
+                    source,
+                    initializer,
+                    depth + 1,
+                    binding.result_index,
+                )?
+            }
         } else {
             None
         };
@@ -2046,6 +2097,23 @@ impl<'w> Resolver<'w, '_> {
             }
             ty
         }))
+    }
+
+    // Default a variable at its declaration. Literal arguments must stay
+    // untyped until generic inference has unified the typed inputs.
+    fn variable_initializer(
+        &mut self,
+        from: &'w Package,
+        source: &Source,
+        initializer: Node<'_>,
+        depth: usize,
+        result_index: usize,
+    ) -> Result<Option<TypeIdentity<'w>>> {
+        if result_index == 0 && untyped_default(initializer) == Some("string") {
+            self.builtin_type(from, "string")
+        } else {
+            self.infer_type(from, source, initializer, depth, result_index)
+        }
     }
 
     fn call_result(
@@ -2189,18 +2257,47 @@ impl<'w> Resolver<'w, '_> {
         &mut self,
         ty: TypeIdentity<'w>,
     ) -> Result<Option<TypeIdentity<'w>>> {
-        let addressable = ty.addressable;
-        let Some((container, pointers)) = self.container(ty)? else {
+        Ok(self.index_types(ty)?.map(|(element, _)| element))
+    }
+
+    fn string_byte(&mut self, package: &'w Package) -> Result<Option<TypeIdentity<'w>>> {
+        match self.builtin_type(package, "byte")? {
+            Some(byte) => Ok(Some(byte)),
+            None => self.builtin_type(package, "uint8"),
+        }
+    }
+
+    /// The optional key distinguishes a map from a sequence. String bytes
+    /// are read-only and do not make strings general-purpose containers.
+    pub(super) fn index_types(
+        &mut self,
+        ty: TypeIdentity<'w>,
+    ) -> Result<Option<(TypeIdentity<'w>, Option<TypeIdentity<'w>>)>> {
+        if ty.type_expression {
+            return Ok(None);
+        }
+        let Some(base) = self.underlying_type(ty)? else {
             return Ok(None);
         };
-        let (mut element, addressable) = match (container, pointers) {
-            (Container::Slice(element), 0) => (element, true),
-            (Container::Array { element, .. }, 0 | 1) => (element, addressable || pointers == 1),
-            (Container::Map { value, .. }, 0) => (value, false),
+        if base.pointers == 0
+            && matches!(&base.kind, TypeKind::Named { name, .. } if name == "string")
+            && self.type_info(base.package, "string")?.is_none()
+        {
+            return Ok(self.string_byte(base.package)?.map(|byte| (byte, None)));
+        }
+        let TypeKind::Container(container, _) = base.kind else {
+            return Ok(None);
+        };
+        let (mut element, addressable, key) = match (*container, base.pointers) {
+            (Container::Slice(element), 0) => (element, true, None),
+            (Container::Array { element, .. }, 0 | 1) => {
+                (element, base.addressable || base.pointers == 1, None)
+            }
+            (Container::Map { key, value }, 0) => (value, false, Some(key)),
             _ => return Ok(None),
         };
         element.addressable = addressable;
-        Ok(Some(element))
+        Ok(Some((element, key)))
     }
 
     pub(super) fn specialize_function<'a>(
@@ -2651,6 +2748,13 @@ impl<'w> Resolver<'w, '_> {
     ) -> Result<bool> {
         self.check_cancelled()?;
         if let TypeKind::Parameter(index) = expected.kind {
+            // Lexically bound parameters are opaque types, not unification
+            // variables from this call's signature.
+            if let Some(name) = &expected.type_parameter_name {
+                return Ok(matches!(actual.kind, TypeKind::Parameter(i) if i == index)
+                    && actual.type_parameter_name.as_ref() == Some(name)
+                    && actual.pointers == expected.pointers);
+            }
             let Some(pointers) = actual.pointers.checked_sub(expected.pointers) else {
                 return Ok(false);
             };
@@ -2862,6 +2966,7 @@ impl<'w> Resolver<'w, '_> {
         let Some(mut reference) = parse(ty) else {
             return Ok(None);
         };
+        let mut syntax = ty;
         let mut constrained = false;
         if lexical
             && let TypeRefKind::Named(named) = &reference.kind
@@ -2879,50 +2984,58 @@ impl<'w> Resolver<'w, '_> {
             {
                 self.inference_memo.transient();
             }
-            if owner.kind() == "type_parameter_declaration" && reference.pointers == 0 {
-                constrained = true;
-                let Some(constraint) = binding.explicit_type.and_then(|explicit| {
-                    symbols::type_constraint(
-                        explicit,
-                        &source.text,
-                        &|node| source.range(node),
-                        cancelled,
-                    )
-                    .methods
-                }) else {
-                    return Ok(None);
-                };
-                reference = constraint;
-            } else if owner.kind() == "type_elem" && reference.pointers == 0 {
+            if owner.kind() == "type_elem" && reference.pointers == 0 {
                 return self.receiver_constraint(from, source, binding.name);
-            } else {
-                let Some(mut underlying) = binding
-                    .explicit_type
-                    .filter(|_| is_type_declaration(owner))
-                    .and_then(parse)
+            }
+            if is_type_declaration(owner) {
+                let mut remaining = MAX_TYPE_DEPTH;
+                let Some(mut ty) = self.local_declared_type(from, source, owner, &mut remaining)?
                 else {
                     return Ok(None);
                 };
-                if !matches!(
-                    underlying.kind,
-                    TypeRefKind::Function(_) | TypeRefKind::Inline(_)
-                ) {
-                    return Ok(None);
-                }
-                let Some(pointers) = underlying.pointers.checked_add(reference.pointers) else {
+                let Some(pointers) = ty.pointers.checked_add(reference.pointers) else {
                     return Ok(None);
                 };
-                underlying.pointers = pointers;
-                reference = underlying;
+                ty.pointers = pointers;
+                return Ok(Some(ty));
+            }
+            let Some(explicit) = binding.explicit_type else {
+                return Ok(None);
+            };
+            syntax = explicit;
+            if owner.kind() == "type_parameter_declaration" && reference.pointers == 0 {
+                constrained = true;
+                let Some(constraint) = symbols::type_constraint(
+                    syntax,
+                    &source.text,
+                    &|node| source.range(node),
+                    cancelled,
+                )
+                .methods
+                else {
+                    return Ok(None);
+                };
+                reference = constraint;
+            } else {
+                return Ok(None);
             }
         }
+        // Function results and inline members are materialized later, after
+        // their lexical scope is gone. Capture from the defining syntax.
+        let substitutions = if lexical
+            && !matches!(&reference.kind, TypeRefKind::Named(n) if n.arguments.is_empty())
+        {
+            self.lexical_type_arguments(from, source, syntax)?
+        } else {
+            Vec::new()
+        };
         let ty = materialize_type_cancellable(
             self.workspace,
             from,
             &source.path,
             &source.imports,
             reference,
-            &[],
+            &substitutions,
             cancelled,
         );
         check_optional_cancelled(cancelled)?;
@@ -2934,6 +3047,111 @@ impl<'w> Resolver<'w, '_> {
         }
         let result = self.constraint_interface(ty);
         Ok(self.type_dependency(result)?.flatten().map(|(ty, ..)| ty))
+    }
+
+    // Resolve at the declaration so a later declaration in an inner block
+    // cannot change the meaning of a key or element. Bound the total work
+    // even for branching chains of local aliases.
+    fn local_declared_type(
+        &self,
+        from: &'w Package,
+        source: &Source,
+        owner: Node<'_>,
+        remaining: &mut usize,
+    ) -> Result<Option<TypeIdentity<'w>>> {
+        if *remaining == 0
+            || !clean_inference_node(owner)
+            || owner.child_by_field_name("type_parameters").is_some()
+        {
+            return Ok(None);
+        }
+        *remaining -= 1;
+        let Some(syntax) = owner.child_by_field_name("type") else {
+            return Ok(None);
+        };
+        let cancelled = self.indexes.cancelled;
+        let Some(reference) =
+            symbols::type_ref_inner(syntax, &source.text, &|node| source.range(node), cancelled)
+        else {
+            return Ok(None);
+        };
+        let substitutions = self.lexical_substitutions(from, source, syntax, remaining)?;
+        let result = materialize_type_cancellable(
+            self.workspace,
+            from,
+            &source.path,
+            &source.imports,
+            reference,
+            &substitutions,
+            cancelled,
+        );
+        self.check_cancelled()?;
+        Ok(result)
+    }
+
+    /// Capture local types and parameters before resolving members by
+    /// package name. A qualified name never denotes a local T.
+    pub(super) fn lexical_type_arguments(
+        &self,
+        from: &'w Package,
+        source: &Source,
+        ty: Node<'_>,
+    ) -> Result<Substitutions<'w>> {
+        let mut remaining = MAX_TYPE_DEPTH;
+        self.lexical_substitutions(from, source, ty, &mut remaining)
+    }
+
+    fn lexical_substitutions(
+        &self,
+        from: &'w Package,
+        source: &Source,
+        ty: Node<'_>,
+        remaining: &mut usize,
+    ) -> Result<Substitutions<'w>> {
+        let mut substitutions = Substitutions::new();
+        let mut pending = vec![ty];
+        while let Some(node) = pending.pop() {
+            self.check_cancelled()?;
+            match node.kind() {
+                // Only the signature contributes types to a function literal.
+                "qualified_type" | "block" => continue,
+                "type_identifier" => {
+                    let name = node_text(node, &source.text);
+                    if !substitutions.iter().any(|(bound, _)| bound == name)
+                        && let Some(binding) = lexical_binding_cancellable(
+                            node,
+                            name,
+                            &source.text,
+                            self.indexes.cancelled,
+                        )
+                        && let Some(owner) =
+                            binding.name.parent().filter(|n| is_lexical_type_owner(*n))
+                    {
+                        let replacement = if is_type_declaration(owner) {
+                            // A local type is visible in its own definition.
+                            // Keep recursive references unresolved, never
+                            // resolving through a same-named package type.
+                            if owner.byte_range().contains(&node.start_byte()) {
+                                None
+                            } else {
+                                self.local_declared_type(from, source, owner, remaining)?
+                            }
+                        } else {
+                            let mut parameter = TypeIdentity::new(
+                                from,
+                                TypeKind::Parameter(binding.name.start_byte()),
+                                0,
+                            );
+                            parameter.type_parameter_name = Some(name.into());
+                            Some(parameter)
+                        };
+                        substitutions.push((name.to_owned(), replacement));
+                    }
+                }
+                _ => pending.extend(node.named_children(&mut node.walk())),
+            }
+        }
+        Ok(substitutions)
     }
 
     fn receiver_constraint(
@@ -3029,8 +3247,13 @@ impl<'w> Resolver<'w, '_> {
                     self.inference_memo.transient();
                     return Ok(None);
                 };
-                let mut ty =
-                    self.infer_type(resolved.package, source, expression, depth, *result_index)?;
+                let mut ty = self.variable_initializer(
+                    resolved.package,
+                    source,
+                    expression,
+                    depth,
+                    *result_index,
+                )?;
                 if let Some(ty) = &mut ty {
                     ty.addressable = true;
                     ty.type_expression = false;
@@ -3099,6 +3322,35 @@ impl<'w> Resolver<'w, '_> {
 pub(super) struct TypeOrigin<'w, 'path> {
     pub(super) package: &'w Package,
     pub(super) file: &'path Path,
+}
+
+/// The extra boolean exists only in a two-variable binding with one RHS.
+pub(super) fn is_second_ok_slot(mut expr: Node<'_>) -> bool {
+    while let Some(parent) = expr.parent() {
+        match parent.kind() {
+            "parenthesized_expression" => expr = parent,
+            "expression_list" if symbols::only_named_child(parent) == Some(expr) => expr = parent,
+            "var_spec" => {
+                return parent
+                    .children_by_field_name("name", &mut parent.walk())
+                    .filter(|n| n.is_named() && !n.is_extra())
+                    .take(3)
+                    .count()
+                    == 2;
+            }
+            "short_var_declaration" | "receive_statement" => {
+                return parent.child_by_field_name("left").is_some_and(|left| {
+                    left.named_children(&mut left.walk())
+                        .filter(|n| !n.is_extra())
+                        .take(3)
+                        .count()
+                        == 2
+                });
+            }
+            _ => break,
+        }
+    }
+    false
 }
 
 pub(super) fn clean_inference_node(node: Node<'_>) -> bool {

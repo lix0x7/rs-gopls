@@ -1045,6 +1045,32 @@ func run() {
     }
 
     #[test]
+    fn untyped_string_arguments_preserve_named_generic_hover_results() {
+        let text = r#"package main
+type K string
+func (k K) Label() string { return string(k) }
+func id[T any](v T) T { return v }
+func pick[T any](x, y T) T { return x }
+var global = "xyz"
+func f(k K) {
+    a := id[K]("x")
+    _ = a.Label()
+    b := pick(k, "x")
+    _ = b.Label()
+    c := "abc"[0]
+    _ = c
+    d := global[0]
+    _ = d
+}
+"#;
+        let (mut engine, path) = open(text);
+        for (name, ty) in [("a", "K"), ("b", "K"), ("c", "byte"), ("d", "byte")] {
+            let hover = at(&mut engine, &path, text, &format!("_ = {name}"), name);
+            assert!(hover.contains(&format!("var {name} {ty} =")), "{hover}");
+        }
+    }
+
+    #[test]
     fn infers_values_and_switch_and_range_bindings_in_the_current_scope() {
         let text = r#"package main
 
@@ -1083,6 +1109,12 @@ func run(payload any) {
     values := map[string]int{"one": 1}
     _, found := values["one"]
     _ = found
+    _, present := ((values["two"]))
+    _ = present
+    firstByte := word[0]
+    _ = firstByte
+    recovered := get()
+    _ = recovered
     last := 42 // trailing local
 }
 "#;
@@ -1113,6 +1145,13 @@ func run(payload any) {
                 "var pair func() (count int64, err error) = get",
             ),
             ("_ = found", "found", "var found bool = values[\"one\"]"),
+            (
+                "_ = present",
+                "present",
+                "var present bool = ((values[\"two\"]))",
+            ),
+            ("_ = firstByte", "firstByte", "var firstByte byte = word[0]"),
+            ("_ = recovered", "recovered", "var recovered int64 = get()"),
         ] {
             let value = at(&mut engine, &path, text, anchor, token);
             assert!(
