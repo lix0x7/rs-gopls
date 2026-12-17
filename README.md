@@ -45,87 +45,93 @@ Put the Go bin directory on `PATH`. The lightweight launcher downloads the exact
 
 ## GoLand feature comparison
 
-✅ Implemented with verification evidence　🟡 Partial or insufficiently verified　❌ No current integration
+✅ Supported　🟡 Partial support or limited verification　❌ No built-in support in the compared setup
 
-The [GoLand](https://www.jetbrains.com/go/) column describes product capabilities. The rs-gopls column covers this branch’s server and IDEA integration. A check mark applies to tested cases. Results can vary on complex projects. IDEA supplies the Go TextMate grammar for syntax coloring. rs-gopls supplies semantic tokens for symbols.
+[GoLand](https://www.jetbrains.com/go/) covers the IDE. [gopls](https://go.dev/gopls/features/) covers the official Go language server with a compatible editor. The comparison uses the local v0.21.1 LSP capabilities, `gopls api-json` and Go documentation. The rs-gopls column covers this branch and its IDEA plugin. Check marks for rs-gopls refer to verified examples. Syntax coloring comes from the editor. Both servers provide semantic tokens.
 
 ### Editing and navigation
 
-| Feature | GoLand | rs-gopls |
-| --- | :---: | :---: |
-| Syntax highlighting (editor grammar) | ✅ | ✅ |
-| Semantic highlighting | ✅ | ✅ |
-| Code completion | ✅ | 🟡 |
-| Automatic imports | ✅ | 🟡 |
-| Go to definition | ✅ | ✅ |
-| Cross-package definition navigation | ✅ | ✅ |
-| Go to type definition | ✅ | ✅ |
-| Go to implementation | ✅ | ✅ |
-| Find usages | ✅ | ✅ |
-| Hover documentation | ✅ | ✅ |
-| Signature help | ✅ | ✅ |
-| Document outline | ✅ | ✅ |
-| Workspace symbol search | ✅ | ✅ |
-| Call hierarchy | ✅ | 🟡 |
-| Type hierarchy | ✅ | 🟡 |
-| Highlight occurrences | ✅ | ✅ |
-| Inlay hints | ✅ | ✅ |
-| Code folding | ✅ | ✅ |
-| Incremental edits | ✅ | ✅ |
-| Whole-file formatting | ✅ | ✅ |
-| Range formatting | ✅ | ❌ |
-| Organize imports | ✅ | ✅ |
+| Feature | GoLand | gopls | rs-gopls |
+| --- | :---: | :---: | :---: |
+| Syntax highlighting (editor grammar) | ✅ | ✅ | ✅ |
+| Semantic highlighting | ✅ | ✅ | ✅ |
+| Code completion | ✅ | ✅ | 🟡 |
+| Automatic imports | ✅ | ✅ | 🟡 |
+| Go to definition | ✅ | ✅ | ✅ |
+| Cross-package definition navigation | ✅ | ✅ | ✅ |
+| Go to type definition | ✅ | ✅ | ✅ |
+| Go to implementation | ✅ | ✅ | ✅ |
+| Find usages | ✅ | ✅ | ✅ |
+| Hover documentation | ✅ | ✅ | ✅ |
+| Signature help | ✅ | ✅ | ✅ |
+| Document outline | ✅ | ✅ | ✅ |
+| Workspace symbol search | ✅ | ✅ | ✅ |
+| Call hierarchy | ✅ | ✅ | 🟡 |
+| Type hierarchy | ✅ | ✅ | 🟡 |
+| Highlight occurrences | ✅ | ✅ | ✅ |
+| Inlay hints | ✅ | ✅ | ✅ |
+| Code folding | ✅ | ✅ | ✅ |
+| Incremental edits | ✅ | ✅ | ✅ |
+| Whole-file formatting | ✅ | ✅ | ✅ |
+| Range formatting | ✅ | ❌ | ❌ |
+| Organize imports | ✅ | ✅ | ✅ |
 
 ### Go semantics and inspections
 
-| Feature | GoLand | rs-gopls |
-| --- | :---: | :---: |
-| Go 1.25 standard library and language features | ✅ | 🟡 |
-| Generic inference and constraints | ✅ | 🟡 |
-| Embedded fields and method sets | ✅ | 🟡 |
-| Current-file diagnostics | ✅ | 🟡 |
-| Quick fixes | ✅ | 🟡 |
-| Project-wide inspections | ✅ | ❌ |
-| Interprocedural nil analysis | ✅ | ❌ |
-| Resource leak inspections | ✅ | ❌ |
+| Feature | GoLand | gopls | rs-gopls |
+| --- | :---: | :---: | :---: |
+| Go 1.25 standard library and language features | ✅ | ✅ | 🟡 |
+| Generic inference and constraints | ✅ | ✅ | 🟡 |
+| Embedded fields and method sets | ✅ | ✅ | 🟡 |
+| Current-file diagnostics | ✅ | ✅ | 🟡 |
+| Quick fixes | ✅ | ✅ | 🟡 |
+| Project-wide inspections | ✅ | 🟡 | ❌ |
+| Interprocedural nil analysis | ✅ | ❌ | ❌ |
+| Resource leak inspections | ✅ | 🟡 | ❌ |
 
 ### Refactoring and code generation
 
-| Feature | GoLand | rs-gopls |
-| --- | :---: | :---: |
-| Cross-file rename and conflict checks | ✅ | 🟡 |
-| Extract function or variable | ✅ | ❌ |
-| Inline function or variable | ✅ | ❌ |
-| Change signature | ✅ | ❌ |
-| Move symbols | ✅ | ❌ |
-| Safe delete | ✅ | ❌ |
-| Generate interface methods | ✅ | ❌ |
-| Fill struct fields | ✅ | ❌ |
+| Feature | GoLand | gopls | rs-gopls |
+| --- | :---: | :---: | :---: |
+| Cross-file rename and conflict checks | ✅ | ✅ | 🟡 |
+| Extract function or variable | ✅ | ✅ | ❌ |
+| Inline function or variable | ✅ | ✅ | ❌ |
+| Change signature | ✅ | 🟡 | ❌ |
+| Move symbols | ✅ | 🟡 | ❌ |
+| Safe delete | ✅ | ❌ | ❌ |
+| Generate interface methods | ✅ | ✅ | ❌ |
+| Fill struct fields | ✅ | ✅ | ❌ |
 
 ### Projects and dependencies
 
-| Feature | GoLand | rs-gopls |
-| --- | :---: | :---: |
-| Go module loading | ✅ | ✅ |
-| Multi-module go.work workspaces | ✅ | 🟡 |
-| GOPATH projects | ✅ | 🟡 |
-| Build tags | ✅ | 🟡 |
-| cgo support | ✅ | 🟡 |
-| Generated code navigation including Kitex | ✅ | 🟡 |
-| Go SDK selector | ✅ | ❌ |
-| Dedicated go.mod and go.work editing | ✅ | ❌ |
+| Feature | GoLand | gopls | rs-gopls |
+| --- | :---: | :---: | :---: |
+| Go module loading | ✅ | ✅ | ✅ |
+| Multi-module go.work workspaces | ✅ | ✅ | 🟡 |
+| GOPATH projects | ✅ | ✅ | 🟡 |
+| Build tags | ✅ | ✅ | 🟡 |
+| cgo support | ✅ | 🟡 | 🟡 |
+| Generated code navigation including Kitex | ✅ | 🟡 | 🟡 |
+| Go SDK selector | ✅ | ❌ | ❌ |
+| Dedicated go.mod and go.work editing | ✅ | ✅ | ❌ |
 
 ### Running, testing and debugging
 
-| Feature | GoLand | rs-gopls |
-| --- | :---: | :---: |
-| Go build and run configurations | ✅ | ❌ |
-| Run tests and subtests | ✅ | ❌ |
-| Run benchmarks | ✅ | ❌ |
-| Coverage display | ✅ | ❌ |
-| Local debugging and variable inspection | ✅ | ❌ |
-| Remote debugging | ✅ | ❌ |
-| Profiling | ✅ | ❌ |
+| Feature | GoLand | gopls | rs-gopls |
+| --- | :---: | :---: | :---: |
+| Go build and run configurations | ✅ | ❌ | ❌ |
+| Run tests and subtests | ✅ | 🟡 | ❌ |
+| Run benchmarks | ✅ | ✅ | ❌ |
+| Coverage display | ✅ | ❌ | ❌ |
+| Local debugging and variable inspection | ✅ | ❌ | ❌ |
+| Remote debugging | ✅ | ❌ | ❌ |
+| Profiling | ✅ | ❌ | ❌ |
+
+**How to read the gopls column**
+
+- The local server advertises both call and type hierarchy and only whole-file formatting. Editor support determines which actions appear. [Refactoring](https://go.dev/gopls/features/transformation) includes extraction and inlining. Signature changes and moving declarations cover selected cases.
+- [Analyzers](https://go.dev/gopls/analyzers) vary in scope. `nilness` examines individual functions and `lostcancel` detects missed context cancellation. The [workspace](https://go.dev/gopls/workspace) and build configuration affect diagnostics and navigation. Kitex-specific cases have not been verified with gopls.
+- The [test code lens](https://go.dev/gopls/codelenses#test) runs individual test and benchmark functions when enabled. It defaults to off. Selecting individual subtests, displaying coverage and debugging can require separate editor tools.
 
 **Verification scope**
 
