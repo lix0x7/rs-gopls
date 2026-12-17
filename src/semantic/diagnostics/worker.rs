@@ -756,7 +756,7 @@ mod tests {
         let path = project.write("sample.go", before);
         let listing = serde_json::json!({
             "Dir": project.root, "ImportPath": "sample", "Name": "sample", "GoFiles": ["sample.go"],
-            "Error": {"Err": "expected operand, found ')'", "Pos": "sample.go:2:20"}
+            "Error": {"Err": "expected operand, found ')'", "Pos": "sample.go:3:20"}
         });
         let graph = Workspace::from_test_listing(
             std::slice::from_ref(&project.root),
@@ -773,11 +773,12 @@ mod tests {
                 .any(|item| item.code == DiagnosticCode::PackageLoad)
         );
 
-        edit(&mut engine, &path, 2, &before.replace("= )", "= 2"));
+        let repaired = before.replace("= )", "= 2");
+        edit(&mut engine, &path, 2, &repaired);
         let first = run(&mut engine, &path, DiagnosticStage::Stage1).unwrap();
         assert!(first.items.is_empty(), "{:?}", first.items);
 
-        edit(&mut engine, &path, 3, &before.replace("= )", "= @"));
+        edit(&mut engine, &path, 3, &repaired.replace("= 1", "= @"));
         let first = run(&mut engine, &path, DiagnosticStage::Stage1).unwrap();
         assert!(
             first

@@ -473,16 +473,10 @@ pub(super) fn projected_signature<'a>(
 
 pub(super) fn projected_package_documentation(source: &Source) -> Option<(&str, String)> {
     let root = source.tree.root_node();
-    let clause = root
-        .named_children(&mut root.walk())
-        .find(|node| node.kind() == "package_clause")?;
-    let name = clause
-        .named_children(&mut clause.walk())
-        .find(|node| node.kind() == "package_identifier")?;
-    Some((
-        node_text(name, &source.text),
-        documentation(clause, &source.text),
-    ))
+    root.named_children(&mut root.walk()).find_map(|clause| {
+        let name = crate::symbols::package_clause_name(clause, &source.text)?;
+        Some((name, documentation(clause, &source.text)))
+    })
 }
 
 #[derive(Clone, Copy)]

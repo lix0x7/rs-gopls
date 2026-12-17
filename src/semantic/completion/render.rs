@@ -18,11 +18,11 @@ use crate::semantic::{
     presentation::{documentation, function_signature, syntax_text},
     shared_disk::SharedPresentation,
     snapshot::{DocumentSnapshot, EngineSnapshot},
-    source::{Source, check_optional_cancelled, node_at_range, node_text},
+    source::{Source, check_optional_cancelled, node_at_range},
 };
 use crate::workspace::path_key;
 
-use super::cursor::{Edit, ancestors};
+use super::cursor::{Edit, ancestors, identifier_char, identifier_start, is_keyword};
 use super::ranking::{Candidate, Insert, compare_candidates, rank};
 use super::{CompletionClientCapabilities, StaleCompletion, stale_presentation};
 
@@ -210,10 +210,16 @@ fn describe_owner(
 
 pub(in crate::semantic) fn package_name(source: &Source) -> Option<&str> {
     let root = source.tree.root_node();
-    let clause = root
-        .named_children(&mut root.walk())
-        .find(|node| node.kind() == "package_clause")?;
-    Some(node_text(clause.named_child(0)?, &source.text))
+    root.named_children(&mut root.walk())
+        .find_map(|node| crate::symbols::package_clause_name(node, &source.text))
+}
+
+pub(in crate::semantic) fn valid_package_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    name != "_"
+        && !is_keyword(name)
+        && chars.next().is_some_and(identifier_start)
+        && chars.all(identifier_char)
 }
 
 #[derive(Default)]

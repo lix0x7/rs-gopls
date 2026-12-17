@@ -4,8 +4,8 @@ use lsp_types::Position;
 
 use super::syntax::visible_range;
 use super::{
-    DiagnosticCode, DiagnosticItem, DiagnosticSeverity, DiagnosticStage, DocumentSnapshot, Package,
-    Workspace, is_test_source,
+    DiagnosticCode, DiagnosticItem, DiagnosticSeverity, DocumentSnapshot, Package, Workspace,
+    is_test_source,
 };
 use crate::workspace::{PackageErrorKind, PackageLoadError, path_key};
 
@@ -100,8 +100,7 @@ pub(super) fn collect_package_errors(
     document: &DocumentSnapshot<'_>,
     package: Option<&Package>,
     group_id: Option<usize>,
-    syntax: &[DiagnosticItem],
-    stage: DiagnosticStage,
+    parser_errors: &[DiagnosticItem],
 ) -> Vec<DiagnosticItem> {
     if graph.package_errors().is_empty() {
         return Vec::new();
@@ -110,7 +109,7 @@ pub(super) fn collect_package_errors(
     let root = document.root_node();
     let fallback = root
         .named_children(&mut root.walk())
-        .find(|n| n.kind() == "package_clause")
+        .find(|&n| crate::symbols::package_clause_name(n, document.text()).is_some())
         .map_or(0..0, |n| n.byte_range());
     graph
         .package_errors()
@@ -119,34 +118,33 @@ pub(super) fn collect_package_errors(
             let positioned = context.position(graph, error, |name| {
                 document.outline().package.as_deref() == Some(name)
             })?;
-            let overlay_parse_error = error.kind != PackageErrorKind::Group
+            let overlay_parse_error = (error.kind == PackageErrorKind::Direct || positioned)
                 && document.version().is_some()
                 && is_parse_error(&error.message);
-            if overlay_parse_error && syntax.is_empty() {
+            if overlay_parse_error && parser_errors.is_empty() {
                 return None;
             }
             let line = if positioned { error.line } else { None };
-            let bytes = line
-                .and_then(|line| {
-                    let line = line.checked_sub(1)?;
-                    let start = document.offset(Position::new(line, 0))?;
-                    let end = document.offset(Position::new(line, u32::MAX))?;
-                    let column = error.column.unwrap_or(1).saturating_sub(1) as usize;
-                    let offset = document
-                        .text()
-                        .floor_char_boundary(start.saturating_add(column).min(end));
-                    Some(offset..offset)
-                })
-                .unwrap_or_else(|| fallback.clone());
-            let range = visible_range(document, bytes);
-            if stage == DiagnosticStage::Stage1
-                && overlay_parse_error
-                && (line.is_none()
-                    || !syntax
-                        .iter()
-                        .any(|item| item.range.start <= range.end && range.start <= item.range.end))
-            {
-                // An unrelated syntax error cannot confirm an old go-list position.
+            let bytes = line.and_then(|line| {
+                let line = line.checked_sub(1)?;
+                let start = document.offset(Position::new(line, 0))?;
+                let end = document.offset(Position::new(line, u32::MAX))?;
+                let column = error.column.unwrap_or(1).saturating_sub(1) as usize;
+                let offset = start.saturating_add(column);
+                if overlay_parse_error && offset > end {
+                    return None;
+                }
+                let offset = document.text().floor_char_boundary(offset.min(end));
+                Some(offset..offset)
+            });
+            let range = match bytes {
+                Some(bytes) => visible_range(document, bytes),
+                None if overlay_parse_error => return None,
+                None => visible_range(document, fallback.clone()),
+            };
+            // In either stage, only a current parser error at the go-list
+            // position can confirm a parse failure from disk.
+            if overlay_parse_error && !parser_errors.iter().any(|item| item.overlaps(range)) {
                 return None;
             }
             Some(DiagnosticItem::new(

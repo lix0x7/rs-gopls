@@ -1,5 +1,6 @@
 use sha2::{Digest as _, Sha256};
 
+use crate::semantic::completion::render::valid_package_name;
 use crate::semantic::diagnostics::DiagnosticPackageNames;
 use crate::semantic::implementation::interface_probe::{
     InterfaceSpellings, ReceiverMethod, TypeReference,
@@ -286,6 +287,16 @@ pub(in crate::semantic) fn decode_file(
     let FileDeclarations::Decoded(core, outline) = wire::decode(bytes, Some(source_len))? else {
         return None;
     };
+    // Older writers could index a comment before the package identifier.
+    // The source digest and declaration summary still match in that case.
+    if core.index.package_name != outline.package
+        || outline
+            .package
+            .as_deref()
+            .is_some_and(|name| !valid_package_name(name))
+    {
+        return None;
+    }
     Some((core, outline))
 }
 

@@ -12,6 +12,7 @@ use DiagnosticCode::*;
 
 mod caches;
 mod drafts;
+mod file_structure_package;
 mod multi_value;
 mod operations;
 
