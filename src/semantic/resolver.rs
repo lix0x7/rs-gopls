@@ -41,6 +41,7 @@ pub(crate) struct TypeIdentity<'w> {
     // A type parameter is resolved through its constraint for member lookup.
     // Method expressions still present the explicitly named receiver type.
     pub(super) type_parameter_name: Option<Arc<str>>,
+    pub(super) parameter_constraint: Option<Arc<TypeIdentity<'w>>>,
 }
 
 #[derive(Clone)]
@@ -79,6 +80,7 @@ impl<'w> TypeIdentity<'w> {
             addressable: false,
             type_expression: false,
             type_parameter_name: None,
+            parameter_constraint: None,
         }
     }
 
@@ -97,6 +99,15 @@ impl<'w> TypeIdentity<'w> {
         let mut parameter = Self::new(package, TypeKind::Parameter(binding.start_byte()), 0);
         parameter.type_parameter_name = Some(name.into());
         parameter
+    }
+
+    fn member_owner(&self) -> &Self {
+        // *P 不继承 P 的约束方法。
+        if self.pointers == 0 {
+            self.parameter_constraint.as_deref().unwrap_or(self)
+        } else {
+            self
+        }
     }
 
     pub(super) fn key(&self) -> Option<TypeKey> {
@@ -200,6 +211,13 @@ pub(super) fn receiver_parameter_origin(parameter: Node<'_>) -> Option<(Node<'_>
 }
 
 pub(super) type Substitutions<'w> = Vec<(String, Option<TypeIdentity<'w>>)>;
+
+#[derive(PartialEq)]
+enum TypeScope {
+    Unscoped,
+    Lexical,
+    Argument,
+}
 
 enum DeclarationSelection<'a> {
     All,
@@ -769,7 +787,8 @@ impl<'w> Resolver<'w, '_> {
         if ty.pointers > 1 {
             return Ok(None);
         }
-        let mut frontier: Vec<(TypeIdentity<'w>, Vec<TypeKey>)> = vec![(ty.clone(), Vec::new())];
+        let mut frontier: Vec<(TypeIdentity<'w>, Vec<TypeKey>)> =
+            vec![(ty.member_owner().clone(), Vec::new())];
 
         // A unique match at the shallowest struct field depth wins. Each
         // embedded interface contributes its entire method set at that depth.
@@ -1154,7 +1173,7 @@ impl<'w> Resolver<'w, '_> {
         mut visit: impl FnMut(usize, VisibleMember<'w>, bool),
     ) -> Result<()> {
         let mut frontier = vec![MemberPath {
-            owner: ty.clone(),
+            owner: ty.member_owner().clone(),
             ancestors: Vec::new(),
             embedded_path: Vec::new(),
             indirect: false,
@@ -2369,30 +2388,10 @@ impl<'w> Resolver<'w, '_> {
         };
         for argument in arguments {
             self.check_cancelled()?;
-            if let Some(argument) = self.type_argument(caller, source, argument)? {
-                actual.push(Some(argument));
-                continue;
-            }
-            // 保留作用域内尚未具体化的类型参数，不把未知名称或同名局部值当成类型。
-            if !matches!(argument.kind(), "identifier" | "type_identifier") {
-                return Ok(None);
-            }
-            let name = node_text(argument, &source.text);
-            let Some(binding) =
-                lexical_binding_cancellable(argument, name, &source.text, self.indexes.cancelled)
-                    .filter(|binding| {
-                        binding.name.parent().is_some_and(|owner| {
-                            matches!(owner.kind(), "type_parameter_declaration" | "type_elem")
-                        })
-                    })
-            else {
+            let Some(argument) = self.type_argument(caller, source, argument)? else {
                 return Ok(None);
             };
-            actual.push(Some(TypeIdentity::lexical_parameter(
-                caller,
-                binding.name,
-                name,
-            )));
+            actual.push(Some(argument));
         }
         Ok((!actual.is_empty() && actual.len() == details.parameters.len()).then_some(ty))
     }
@@ -2407,7 +2406,9 @@ impl<'w> Resolver<'w, '_> {
             self.inference_memo.transient();
             return Ok(None);
         }
-        let Some(ty) = self.source_type_checked(caller, source, argument)? else {
+        let Some(ty) =
+            self.source_type_with_scope(caller, source, argument, TypeScope::Argument)?
+        else {
             return Ok(None);
         };
         if let TypeKind::Named { name, .. } = &ty.kind
@@ -2971,7 +2972,7 @@ impl<'w> Resolver<'w, '_> {
         source: &Source,
         ty: Node<'_>,
     ) -> Option<TypeIdentity<'w>> {
-        self.source_type_with_scope(from, source, ty, false)
+        self.source_type_with_scope(from, source, ty, TypeScope::Unscoped)
             .expect("unscoped type syntax does not read dependencies")
     }
 
@@ -2981,7 +2982,7 @@ impl<'w> Resolver<'w, '_> {
         source: &Source,
         ty: Node<'_>,
     ) -> Result<Option<TypeIdentity<'w>>> {
-        self.source_type_with_scope(from, source, ty, true)
+        self.source_type_with_scope(from, source, ty, TypeScope::Lexical)
     }
 
     fn source_type_with_scope(
@@ -2989,8 +2990,9 @@ impl<'w> Resolver<'w, '_> {
         from: &'w Package,
         source: &Source,
         ty: Node<'_>,
-        lexical: bool,
+        scope: TypeScope,
     ) -> Result<Option<TypeIdentity<'w>>> {
+        let lexical = scope != TypeScope::Unscoped;
         let cancelled = if lexical {
             self.indexes.cancelled
         } else {
@@ -3023,6 +3025,21 @@ impl<'w> Resolver<'w, '_> {
                     .is_some_and(|scope| !clean_inference_node(scope))
             {
                 self.inference_memo.transient();
+            }
+            // 类型实参保留声明身份与指针深度，约束只用于查找方法。
+            if scope == TypeScope::Argument
+                && matches!(owner.kind(), "type_parameter_declaration" | "type_elem")
+            {
+                if !named.arguments.is_empty() {
+                    return Ok(None);
+                }
+                let mut parameter =
+                    TypeIdentity::lexical_parameter(from, binding.name, &named.name);
+                parameter.pointers = reference.pointers;
+                parameter.parameter_constraint = self
+                    .source_type_checked(from, source, binding.name)?
+                    .map(Arc::new);
+                return Ok(Some(parameter));
             }
             if owner.kind() == "type_elem" && reference.pointers == 0 {
                 return self.receiver_constraint(from, source, binding.name);
@@ -4464,8 +4481,9 @@ mod enumeration_tests {
             "    _ = (*Pair[P, int]).Write; _ = Pair[int, P].Read\n",
             "    _ = (*Pair[P, Q]).Write; _ = (*Pair[int, string]).Write\n",
             "    _ = Pair[P, int].Write; _ = (*Pair[P]).Write\n",
-            "    _ = (*Box[Missing]).Run; _ = (*Pair[int, Missing]).Write\n",
+            "    _ = (*Box[Missing]).Run; _ = (*Pair[int, Missing]).Write; _ = Box[*Missing].Read\n",
             "    { P := 1; _ = (*Pair[int, P]).Write; _ = Box[P].Read }\n",
+            "    { P := new(int); _ = Box[*P].Read; _ = (*Pair[*P, int]).Write }\n",
             "}\n",
             "func (Box[U]) check() { _ = (*Box[U]).Run }\n",
         );
@@ -4484,8 +4502,11 @@ mod enumeration_tests {
                 ("(*Pair[P]).Write", None),
                 ("(*Box[Missing]).Run", None),
                 ("(*Pair[int, Missing]).Write", None),
+                ("Box[*Missing].Read", None),
                 ("(*Pair[int, P]).Write", None),
                 ("Box[P].Read", None),
+                ("Box[*P].Read", None),
+                ("(*Pair[*P, int]).Write", None),
             ] {
                 let method = expr.rsplit_once('.').unwrap().1;
                 let end = text.find(expr).unwrap() + expr.len();
@@ -4502,6 +4523,62 @@ mod enumeration_tests {
                     )
                 });
                 assert_eq!(hit, expected, "{expr}");
+            }
+        });
+    }
+
+    #[test]
+    fn method_expressions_keep_lexical_arguments_and_their_constraint_methods() {
+        let text = concat!(
+            "package sample\n",
+            "type Reader interface { Read() }\n",
+            "type Box[T any] struct{}\n",
+            "func (Box[T]) Get() T { panic(\"stub\") }\n",
+            "type Pair[A, B any] struct{}\n",
+            "func (*Pair[A, B]) Get() B { panic(\"stub\") }\n",
+            "func use[P Reader]() {\n",
+            "    _ = Box[P].Get; _ = Box[*P].Get; _ = (*Pair[int, **P]).Get\n",
+            "}\n",
+        );
+        with_resolver(text, |resolver, package, document| {
+            let source = document.indexed();
+            for (expr, receiver, result) in [
+                ("Box[P].Get", "Box[P]", "P"),
+                ("Box[*P].Get", "Box[*P]", "*P"),
+                ("(*Pair[int, **P]).Get", "*Pair[int, **P]", "**P"),
+            ] {
+                let start = text.find(expr).unwrap();
+                let node = document
+                    .root_node()
+                    .named_descendant_for_byte_range(start, start + expr.len())
+                    .unwrap();
+                let ty = resolver
+                    .infer_type(package, source, node, 0, 0)
+                    .unwrap()
+                    .expect(expr);
+                let signature = resolver.callable_components(ty).unwrap().unwrap();
+                assert_eq!(
+                    resolver
+                        .type_text(package, source, &signature.parameters[0])
+                        .unwrap()
+                        .as_deref(),
+                    Some(receiver),
+                );
+                let actual = &signature.results[0];
+                assert_eq!(
+                    resolver
+                        .type_text(package, source, actual)
+                        .unwrap()
+                        .as_deref(),
+                    Some(result)
+                );
+                assert!(
+                    matches!(actual.kind, TypeKind::Parameter(offset) if offset == text.find("P Reader").unwrap())
+                );
+                let method = resolver.member(package, actual, "Read", true).unwrap();
+                assert_eq!(method.is_some(), result == "P", "{expr}");
+                let members = resolver.visible_members(package, actual).unwrap();
+                assert_eq!(names(&members).contains(&"Read"), result == "P", "{expr}");
             }
         });
     }
