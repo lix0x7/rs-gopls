@@ -1591,16 +1591,31 @@ impl<'w> Resolver<'w, '_> {
 
     pub(super) fn underlying_type(
         &mut self,
+        ty: TypeIdentity<'w>,
+    ) -> Result<Option<TypeIdentity<'w>>> {
+        self.expand_underlying_type(ty, false)
+    }
+
+    fn expand_underlying_type(
+        &mut self,
         mut ty: TypeIdentity<'w>,
+        require_bound: bool,
     ) -> Result<Option<TypeIdentity<'w>>> {
         for _ in 0..MAX_TYPE_DEPTH {
             self.check_cancelled()?;
-            if !matches!(ty.kind, TypeKind::Named { .. }) {
+            let TypeKind::Named { arguments, .. } = &ty.kind else {
                 return Ok(Some(ty));
-            }
+            };
             let Some((file, details, substitutions)) = self.type_context(&ty)? else {
                 return Ok(Some(ty));
             };
+            // range 不会推断缺失的类型实参，展开别名前先逐层检查，避免误用同名包级类型。
+            if require_bound
+                && (arguments.len() != details.parameters.len()
+                    || arguments.iter().any(Option::is_none))
+            {
+                return Ok(None);
+            }
             let Some(reference) = details.alias.or(details.underlying) else {
                 return Ok(Some(ty));
             };
@@ -1841,7 +1856,7 @@ impl<'w> Resolver<'w, '_> {
             if ty.type_expression {
                 return Ok(None);
             }
-            let Some(underlying) = self.underlying_type(ty)? else {
+            let Some(underlying) = self.expand_underlying_type(ty, true)? else {
                 return Ok(None);
             };
             // range 函数的迭代变量来自 yield 参数，保留泛型实参和声明所在包。
@@ -2977,7 +2992,8 @@ impl<'w> Resolver<'w, '_> {
         if !clean_inference_node(ty) {
             self.inference_memo.transient();
         }
-        let parse = if lexical && matches!(ty.kind(), "func_literal" | "function_type") {
+        // 容器内的函数结果也需要等词法替换完成后再判断类型。
+        let parse = if lexical {
             symbols::type_ref_with_local_results
         } else {
             symbols::type_ref_inner
@@ -3788,7 +3804,6 @@ impl<'w> Resolver<'w, '_> {
         iterator: TypeIdentity<'w>,
         index: usize,
     ) -> Result<Option<TypeIdentity<'w>>> {
-        // range 不提供实参来推导剩余泛型参数，不能回退到同名包级类型。
         if let TypeKind::Function {
             signature,
             substitutions,
@@ -3811,7 +3826,8 @@ impl<'w> Resolver<'w, '_> {
         if function.variadic || !function.results.is_empty() || function.parameters.len() != 1 {
             return Ok(None);
         }
-        let Some(callback) = self.underlying_type(function.parameters.remove(0))? else {
+        let Some(callback) = self.expand_underlying_type(function.parameters.remove(0), true)?
+        else {
             return Ok(None);
         };
         if callback.pointers != 0 {
@@ -4285,6 +4301,44 @@ func visit(seq Seq[Item], pairs Seq2[Key, *Item], walk Walk) {
     }
 
     #[test]
+    fn range_over_func_requires_all_named_iterator_arguments() {
+        let text = r#"package sample
+type T struct{ Wrong int }
+type Item struct{ Name string }
+type Seq[T any] func(func(T) bool)
+type Pair[T, U any] func(func(T, U) bool)
+type Alias[T any] = Seq[T]
+type Yield[T any] func(T) bool
+func use(s Seq, partial Pair[Item], alias Alias, good Seq[Item], walk func(Yield)) {
+    for bare := range s { _ = bare.Wrong }
+    for first := range partial { _ = first.Name }
+    for missing := range alias { _ = missing.Wrong }
+    for callback := range walk { _ = callback.Wrong }
+    for bound := range good { _ = bound.Name }
+}
+"#;
+        with_resolver(text, |resolver, package, document| {
+            for (var, field, expected) in [
+                ("bare", "Wrong", None),
+                ("first", "Name", None),
+                ("missing", "Wrong", None),
+                ("callback", "Wrong", None),
+                ("bound", "Name", Some(2)),
+            ] {
+                let start = text.find(&format!("{var}.{field}")).unwrap();
+                let receiver = document
+                    .root_node()
+                    .named_descendant_for_byte_range(start, start + var.len())
+                    .unwrap();
+                let target = resolver
+                    .selector(package, document.indexed(), receiver, field, 0)
+                    .unwrap();
+                assert_eq!(target.map(|m| m.symbol.range.start.line), expected, "{var}");
+            }
+        });
+    }
+
+    #[test]
     fn range_over_func_requires_instantiation_and_preserves_local_aliases() {
         let text = r#"package sample
 type Item struct{ Name string }
@@ -4300,8 +4354,16 @@ func f() {
     type Walk func(func(Item) Continue)
     var walk Walk
     for named := range walk { _ = named.Name }
+    var iterators []func(func(Item) Continue)
+    for _, seq := range iterators {
+        for nested := range seq { _ = nested.Name }
+    }
     {
         type Continue bool
+        var distinct []func(func(Item) Continue)
+        for _, seq := range distinct {
+            for rejected := range seq { _ = rejected.Name }
+        }
         for invalid := range func(yield func(Item) Continue) {} { _ = invalid.Name }
         type Alias = Continue
         for indirect := range func(yield func(Item) Alias) {} { _ = indirect.Name }
@@ -4320,6 +4382,8 @@ func f() {
                 ("bound", true),
                 ("valid", true),
                 ("named", true),
+                ("nested", true),
+                ("rejected", false),
                 ("invalid", false),
                 ("indirect", false),
                 ("blocked", false),
@@ -4333,8 +4397,11 @@ func f() {
                     .infer_type(package, document.indexed(), receiver, 0, 0)
                     .unwrap();
                 if expected {
+                    let ty = ty.unwrap_or_else(|| panic!("missing type for {var}"));
+                    let members = resolver.visible_members(package, &ty).unwrap();
+                    assert_eq!(names(&members), ["Name"], "{var}");
                     assert!(
-                        matches!(ty.unwrap().kind, TypeKind::Named { name, .. } if name == "Item"),
+                        matches!(ty.kind, TypeKind::Named { name, .. } if name == "Item"),
                         "{var}"
                     );
                 } else {
