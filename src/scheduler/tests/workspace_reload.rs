@@ -97,6 +97,40 @@ fn workspace_references_join_one_test_view_prewarm_or_use_its_installed_view() {
 }
 
 #[test]
+fn disabling_test_prewarm_still_loads_test_references_on_demand() {
+    let project = TestProject::new();
+    let api = project.write("api.go", "package sample\nfunc Find() {}\n");
+    let test = project.write("api_test.go", "package sample\nfunc test() { Find() }\n");
+    let mut session = Session::start(&project);
+    session.notify(
+        DidChangeConfiguration::METHOD,
+        json!({ "settings": { "env": { "RS_GOPLS_PREWARM_TESTS": "0" } } }),
+    );
+    let production = session.begin_load();
+    assert!(!production.include_tests);
+    session.deliver(production, Ok(project.workspace(&["api.go"], false)));
+    assert!(session.scheduler().prewarm.is_none());
+    assert!(session.scheduler().requested.is_none());
+    session.request(1, References::METHOD, reference(&api, 1, 5));
+    let load = session.begin_load();
+    assert!(load.include_tests);
+    session.deliver(load, Ok(test_graph(&project)));
+    session.finish_searches();
+    let rows = session
+        .reply(1)
+        .result
+        .as_ref()
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .any(|row| row["uri"] == json!(path_uri(&test).unwrap()))
+    );
+}
+
+#[test]
 fn workspace_configuration_change_cancels_the_old_test_view_prewarm() {
     let project = TestProject::new();
     project.write("api.go", "package sample\n");
