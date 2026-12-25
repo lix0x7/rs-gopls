@@ -36,6 +36,8 @@ pub(crate) struct TypeIdentity<'w> {
     pub(super) package: &'w Package,
     pub(super) kind: TypeKind<'w>,
     pub(super) pointers: u8,
+    // 局部定义会展开为底层类型，仍须区分它与同一底层类型的别名。
+    pub(super) locally_defined: bool,
     pub(super) addressable: bool,
     pub(super) type_expression: bool,
     // A type parameter is resolved through its constraint for member lookup.
@@ -76,6 +78,7 @@ impl<'w> TypeIdentity<'w> {
             package,
             kind,
             pointers,
+            locally_defined: false,
             addressable: false,
             type_expression: false,
             type_parameter_name: None,
@@ -110,6 +113,7 @@ impl<'w> TypeIdentity<'w> {
         self.pointers = self.pointers.saturating_add(from.pointers);
         self.addressable = from.addressable;
         self.type_expression = from.type_expression;
+        self.locally_defined |= from.locally_defined;
     }
 }
 
@@ -2973,10 +2977,13 @@ impl<'w> Resolver<'w, '_> {
         if !clean_inference_node(ty) {
             self.inference_memo.transient();
         }
-        let parse = |node| {
-            symbols::type_ref_inner(node, &source.text, &|node| source.range(node), cancelled)
+        let parse = if lexical && matches!(ty.kind(), "func_literal" | "function_type") {
+            symbols::type_ref_with_local_results
+        } else {
+            symbols::type_ref_inner
         };
-        let Some(mut reference) = parse(ty) else {
+        let Some(mut reference) = parse(ty, &source.text, &|node| source.range(node), cancelled)
+        else {
             return Ok(None);
         };
         let mut syntax = ty;
@@ -3083,9 +3090,12 @@ impl<'w> Resolver<'w, '_> {
             return Ok(None);
         };
         let cancelled = self.indexes.cancelled;
-        let Some(reference) =
-            symbols::type_ref_inner(syntax, &source.text, &|node| source.range(node), cancelled)
-        else {
+        let Some(reference) = symbols::type_ref_with_local_results(
+            syntax,
+            &source.text,
+            &|node| source.range(node),
+            cancelled,
+        ) else {
             return Ok(None);
         };
         let substitutions = self.lexical_substitutions(from, source, syntax, remaining)?;
@@ -3099,7 +3109,10 @@ impl<'w> Resolver<'w, '_> {
             cancelled,
         );
         self.check_cancelled()?;
-        Ok(result)
+        Ok(result.map(|mut ty| {
+            ty.locally_defined |= owner.kind() == "type_spec";
+            ty
+        }))
     }
 
     /// Capture local types and parameters before resolving members by
@@ -3137,10 +3150,12 @@ impl<'w> Resolver<'w, '_> {
                             &source.text,
                             self.indexes.cancelled,
                         )
-                        && let Some(owner) =
-                            binding.name.parent().filter(|n| is_lexical_type_owner(*n))
+                        && let Some(owner) = binding.name.parent()
                     {
-                        let replacement = if is_type_declaration(owner) {
+                        let replacement = if !is_lexical_type_owner(owner) {
+                            // 局部变量也会遮蔽同名预声明类型。
+                            None
+                        } else if is_type_declaration(owner) {
                             // A local type is visible in its own definition.
                             // Keep recursive references unresolved, never
                             // resolving through a same-named package type.
@@ -3773,6 +3788,20 @@ impl<'w> Resolver<'w, '_> {
         iterator: TypeIdentity<'w>,
         index: usize,
     ) -> Result<Option<TypeIdentity<'w>>> {
+        // range 不提供实参来推导剩余泛型参数，不能回退到同名包级类型。
+        if let TypeKind::Function {
+            signature,
+            substitutions,
+            ..
+        } = &iterator.kind
+            && signature.type_parameters.iter().any(|parameter| {
+                !substitutions
+                    .iter()
+                    .any(|(name, ty)| *name == parameter.name && ty.is_some())
+            })
+        {
+            return Ok(None);
+        }
         if iterator.pointers != 0 {
             return Ok(None);
         }
@@ -3799,6 +3828,7 @@ impl<'w> Resolver<'w, '_> {
         };
         // yield 必须返回预声明的 bool 或其别名，不能接受同名自定义类型。
         if result.pointers != 0
+            || result.locally_defined
             || !matches!(&result.kind, TypeKind::Named { name, .. } if name == "bool")
             || self.has_symbol(result.package, "bool")?
         {
@@ -4255,11 +4285,72 @@ func visit(seq Seq[Item], pairs Seq2[Key, *Item], walk Walk) {
     }
 
     #[test]
+    fn range_over_func_requires_instantiation_and_preserves_local_aliases() {
+        let text = r#"package sample
+type Item struct{ Name string }
+type T struct{ Wrong int }
+func seq[T any](yield func(T) bool) {}
+func pair[T, U any](yield func(T, U) bool) {}
+func f() {
+    for bare := range seq { _ = bare.Wrong }
+    for partial := range pair[Item] { _ = partial.Name }
+    for bound := range seq[Item] { _ = bound.Name }
+    type Continue = bool
+    for valid := range func(yield func(Item) Continue) {} { _ = valid.Name }
+    type Walk func(func(Item) Continue)
+    var walk Walk
+    for named := range walk { _ = named.Name }
+    {
+        type Continue bool
+        for invalid := range func(yield func(Item) Continue) {} { _ = invalid.Name }
+        type Alias = Continue
+        for indirect := range func(yield func(Item) Alias) {} { _ = indirect.Name }
+    }
+    {
+        bool := true
+        _ = bool
+        for blocked := range func(yield func(Item) bool) {} { _ = blocked.Name }
+    }
+}
+"#;
+        with_resolver(text, |resolver, package, document| {
+            for (var, expected) in [
+                ("bare", false),
+                ("partial", false),
+                ("bound", true),
+                ("valid", true),
+                ("named", true),
+                ("invalid", false),
+                ("indirect", false),
+                ("blocked", false),
+            ] {
+                let start = text.find(&format!("{var}.")).unwrap();
+                let receiver = document
+                    .root_node()
+                    .named_descendant_for_byte_range(start, start + var.len())
+                    .unwrap();
+                let ty = resolver
+                    .infer_type(package, document.indexed(), receiver, 0, 0)
+                    .unwrap();
+                if expected {
+                    assert!(
+                        matches!(ty.unwrap().kind, TypeKind::Named { name, .. } if name == "Item"),
+                        "{var}"
+                    );
+                } else {
+                    assert!(ty.is_none(), "{var}");
+                }
+            }
+        });
+    }
+
+    #[test]
     fn range_over_func_rejects_invalid_iterators() {
         for declaration in [
             "func seq(yield func(Item) bool, extra int) {}",
             "func seq(yield func(Item) bool) int { return 0 }",
             "func seq(yield func(Item, Item, Item) bool) {}",
+            "func seq(yield func(...Item) bool) {}",
             "func seq(yield func(Item)) {}",
             "func seq(yield func(Item) *bool) {}",
             "type Continue bool\nfunc seq(yield func(Item) Continue) {}",
