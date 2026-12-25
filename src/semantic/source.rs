@@ -38,6 +38,9 @@ impl OpenText {
     }
 
     pub(super) fn edit(&mut self, changes: &[TextDocumentContentChangeEvent]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
         let mut text = Cow::Borrowed(self.text.as_str());
         let mut lines = self.lines.clone();
         for change in changes {
@@ -747,6 +750,9 @@ impl Source {
         changes: &[TextDocumentContentChangeEvent],
         mut observe: Option<&mut dyn FnMut(TextEditDelta<'_>) -> bool>,
     ) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
         let mut text = Cow::Borrowed(self.text.as_str());
         let mut tree = self.tree.clone();
         let mut lines = self.lines.clone();
@@ -1702,6 +1708,69 @@ mod tests {
         assert_eq!(original.text.as_str(), "abc😀尾\r\nend");
         assert_eq!(original.lines.starts, LineIndex::new(&original.text).starts);
         assert!(edited.edit(&[change(range(4, 4), "!")]).is_err());
+    }
+
+    #[test]
+    fn empty_edits_reuse_text_and_tree() {
+        let mut parser = parser();
+        let mut open = OpenText::new("package p\n".into(), LargeFileMemoryOpt::default());
+        let text = open.text.clone();
+        open.edit(&[]).unwrap();
+        assert!(Arc::ptr_eq(&open.text, &text));
+        let mut source = open
+            .parse_with_cancellation(&mut parser, PathBuf::new(), None)
+            .unwrap();
+        let root = source.tree.root_node().id();
+        source
+            .edit(&mut parser, &[], Some(&mut |_| panic!("unexpected edit")))
+            .unwrap();
+        assert!(Arc::ptr_eq(&source.text, &text));
+        assert_eq!(source.tree.root_node().id(), root);
+    }
+
+    #[test]
+    fn replacement_then_ranged_edit_matches_fresh_parse_when_literal_ranges_change() {
+        let mut parser = parser();
+        let config = LargeFileMemoryOpt::with_thresholds(1, 8);
+        let initial = "package p\nvar A = []byte{1,2,3,4,5,6}\n";
+        let replacement = "package p\r\nvar A = []byte{1,2,3,4,5,6}\r\nvar B = []byte{7,8,9,0,1,2}\r\nvar S = \"😀x\"\r\n";
+        let changes = [
+            change(None, replacement),
+            change(
+                Some(Range::new(Position::new(3, 11), Position::new(3, 12))),
+                "尾",
+            ),
+        ];
+        let mut open = OpenText::new(initial.into(), config);
+        let mut source = open
+            .clone()
+            .parse_with_cancellation(&mut parser, PathBuf::new(), None)
+            .unwrap();
+        assert_eq!(source.scalar_holes().len(), 1);
+        open.edit(&changes).unwrap();
+        source.edit(&mut parser, &changes, None).unwrap();
+        let fresh = OpenText::new(replacement.replace("😀x", "😀尾"), config)
+            .parse_with_cancellation(&mut parser, PathBuf::new(), None)
+            .unwrap();
+        assert_eq!(source.scalar_holes().len(), 2);
+        assert_eq!(source.scalar_holes(), fresh.scalar_holes());
+        assert_eq!(source.tree.included_ranges(), fresh.tree.included_ranges());
+        assert_eq!(
+            source.tree.root_node().to_sexp(),
+            fresh.tree.root_node().to_sexp()
+        );
+        for (text, lines) in [(&open.text, &open.lines), (&source.text, &source.lines)] {
+            assert_eq!(text, &fresh.text);
+            assert_eq!(lines.starts, fresh.lines.starts);
+            for (byte, _) in text.char_indices() {
+                let position = fresh.lines.position(&fresh.text, byte);
+                assert_eq!(lines.position(text, byte), position);
+                assert_eq!(
+                    lines.offset(text, position),
+                    fresh.lines.offset(&fresh.text, position)
+                );
+            }
+        }
     }
 
     #[test]
