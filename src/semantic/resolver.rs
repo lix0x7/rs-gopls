@@ -93,6 +93,12 @@ impl<'w> TypeIdentity<'w> {
         )
     }
 
+    fn lexical_parameter(package: &'w Package, binding: Node<'_>, name: &str) -> Self {
+        let mut parameter = Self::new(package, TypeKind::Parameter(binding.start_byte()), 0);
+        parameter.type_parameter_name = Some(name.into());
+        parameter
+    }
+
     pub(super) fn key(&self) -> Option<TypeKey> {
         match &self.kind {
             TypeKind::Named { name, .. } => Some(TypeKey::Named(
@@ -1946,6 +1952,21 @@ impl<'w> Resolver<'w, '_> {
                     _ => None,
                 })
             }
+            // 多实参的 (*Pair[P, Q]).Method 会将 *Pair 解析为 pointer_type，
+            // 与单实参的 (*Box[P]).Method 中的 unary_expression 不同。
+            "pointer_type" => {
+                let Some(base) = symbols::only_named_child(expression) else {
+                    return Ok(None);
+                };
+                let Some(mut ty) = self
+                    .infer_type(from, source, base, depth + 1, 0)?
+                    .filter(|ty| ty.type_expression)
+                else {
+                    return Ok(None);
+                };
+                ty.pointers = ty.pointers.saturating_add(1);
+                Ok(Some(ty))
+            }
             "type_instantiation_expression" => {
                 let Some(function) = expression.child_by_field_name("type") else {
                     return Ok(None);
@@ -2350,9 +2371,28 @@ impl<'w> Resolver<'w, '_> {
             self.check_cancelled()?;
             if let Some(argument) = self.type_argument(caller, source, argument)? {
                 actual.push(Some(argument));
-            } else {
+                continue;
+            }
+            // 保留作用域内尚未具体化的类型参数，不把未知名称或同名局部值当成类型。
+            if !matches!(argument.kind(), "identifier" | "type_identifier") {
                 return Ok(None);
             }
+            let name = node_text(argument, &source.text);
+            let Some(binding) =
+                lexical_binding_cancellable(argument, name, &source.text, self.indexes.cancelled)
+                    .filter(|binding| {
+                        binding.name.parent().is_some_and(|owner| {
+                            matches!(owner.kind(), "type_parameter_declaration" | "type_elem")
+                        })
+                    })
+            else {
+                return Ok(None);
+            };
+            actual.push(Some(TypeIdentity::lexical_parameter(
+                caller,
+                binding.name,
+                name,
+            )));
         }
         Ok((!actual.is_empty() && actual.len() == details.parameters.len()).then_some(ty))
     }
@@ -3137,13 +3177,7 @@ impl<'w> Resolver<'w, '_> {
                                 self.local_declared_type(from, source, owner, remaining)?
                             }
                         } else {
-                            let mut parameter = TypeIdentity::new(
-                                from,
-                                TypeKind::Parameter(binding.name.start_byte()),
-                                0,
-                            );
-                            parameter.type_parameter_name = Some(name.into());
-                            Some(parameter)
+                            Some(TypeIdentity::lexical_parameter(from, binding.name, name))
                         };
                         substitutions.push((name.to_owned(), replacement));
                     }
@@ -4411,6 +4445,64 @@ mod enumeration_tests {
                     .unwrap()
                     .is_none()
             );
+        });
+    }
+
+    #[test]
+    fn method_expressions_with_generic_receivers_resolve_to_their_declarations() {
+        let text = concat!(
+            "package sample\n",
+            "type Box[T any] struct{}\n",
+            "func (*Box[T]) Run() {}\n",
+            "func (Box[T]) Read() {}\n",
+            "type Pair[A, B any] struct{}\n",
+            "func (*Pair[A, B]) Write() {}\n",
+            "func (Pair[A, B]) Read() {}\n",
+            "func use[P, Q any]() {\n",
+            "    _ = (*Box[P]).Run; _ = Box[Q].Read\n",
+            "    _ = (*Box[int]).Run; _ = Box[int].Run\n",
+            "    _ = (*Pair[P, int]).Write; _ = Pair[int, P].Read\n",
+            "    _ = (*Pair[P, Q]).Write; _ = (*Pair[int, string]).Write\n",
+            "    _ = Pair[P, int].Write; _ = (*Pair[P]).Write\n",
+            "    _ = (*Box[Missing]).Run; _ = (*Pair[int, Missing]).Write\n",
+            "    { P := 1; _ = (*Pair[int, P]).Write; _ = Box[P].Read }\n",
+            "}\n",
+            "func (Box[U]) check() { _ = (*Box[U]).Run }\n",
+        );
+        with_resolver(text, |resolver, package, document| {
+            for (expr, declaration) in [
+                ("(*Box[P]).Run", Some("(*Box[T]) Run")),
+                ("Box[Q].Read", Some("(Box[T]) Read")),
+                ("(*Box[int]).Run", Some("(*Box[T]) Run")),
+                ("(*Box[U]).Run", Some("(*Box[T]) Run")),
+                ("(*Pair[P, int]).Write", Some("(*Pair[A, B]) Write")),
+                ("Pair[int, P].Read", Some("(Pair[A, B]) Read")),
+                ("(*Pair[P, Q]).Write", Some("(*Pair[A, B]) Write")),
+                ("(*Pair[int, string]).Write", Some("(*Pair[A, B]) Write")),
+                ("Pair[P, int].Write", None),
+                ("Box[int].Run", None),
+                ("(*Pair[P]).Write", None),
+                ("(*Box[Missing]).Run", None),
+                ("(*Pair[int, Missing]).Write", None),
+                ("(*Pair[int, P]).Write", None),
+                ("Box[P].Read", None),
+            ] {
+                let method = expr.rsplit_once('.').unwrap().1;
+                let end = text.find(expr).unwrap() + expr.len();
+                let source = document.indexed();
+                let query = source.reference_at_offset(end - method.len()).unwrap();
+                let hit = resolver
+                    .declaration_location(package, source, query, document.path().parent().unwrap())
+                    .unwrap();
+                let expected = declaration.map(|decl| {
+                    let end = text.find(decl).unwrap() + decl.len();
+                    (
+                        document.path().to_owned(),
+                        document.byte_range(end - method.len()..end),
+                    )
+                });
+                assert_eq!(hit, expected, "{expr}");
+            }
         });
     }
 
