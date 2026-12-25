@@ -81,11 +81,11 @@ fn local_declaration(
     ))
 }
 
-// 包图尚未就绪时，只解析当前文件中直接声明的接收者成员。局部遮蔽和提升成员交给完整解析器。
-fn direct_receiver_member(
-    document: &DocumentSnapshot<'_>,
+// 先排除局部遮蔽和普通变量，避免为不适用的选择器请求文件索引。
+fn direct_receiver_selector<'a>(
+    document: &'a DocumentSnapshot<'_>,
     reference: ReferenceQuery<'_>,
-) -> Option<Range> {
+) -> Option<(String, &'a str)> {
     let ReferenceQuery::Member { receiver, name } = reference else {
         return None;
     };
@@ -106,10 +106,7 @@ fn direct_receiver_member(
     if owner.qualifier.is_some() || ty.pointers > 1 {
         return None;
     }
-    let member = document
-        .declarations()
-        .member(&owner.name, &document.text()[name.byte_range()])?;
-    Some(member.range)
+    Some((owner.name, &document.text()[name.byte_range()]))
 }
 
 impl EngineSnapshot<'_> {
@@ -149,17 +146,24 @@ impl EngineSnapshot<'_> {
         }
         let require_tests = is_test_source(document.path());
         self.note_test_requirement(require_tests);
-        let package = match self.package_for(document, require_tests) {
+        let package = self.package_for(document, require_tests);
+        // 没有可用包时统一提供文件内跳转，包括包图加载后被构建标签排除的文件。
+        if kind == DefinitionKind::Declaration
+            && !matches!(package, QueryProgress::Ready(Some(_)))
+            && let Some((owner, name)) = direct_receiver_selector(document, reference)
+            && let Some(member) = self
+                .navigation_symbols(document.indexed())?
+                .symbols
+                .member(&owner, name)
+        {
+            record(probe, |counts| counts.definition_route = "local");
+            let target = (document.path().to_owned(), member.range);
+            return Ok(QueryProgress::Ready(Some(target)));
+        }
+        let package = match package {
             QueryProgress::Ready(Some(package)) => package,
             QueryProgress::Ready(None) => return Ok(QueryProgress::Ready(None)),
             QueryProgress::Pending(load) => {
-                if kind == DefinitionKind::Declaration
-                    && let Some(range) = direct_receiver_member(document, reference)
-                {
-                    record(probe, |counts| counts.definition_route = "local");
-                    let target = (document.path().to_owned(), range);
-                    return Ok(QueryProgress::Ready(Some(target)));
-                }
                 record(probe, |counts| counts.workspace_wait());
                 return Ok(QueryProgress::Pending(load));
             }
@@ -238,6 +242,39 @@ mod tests {
                     )
                 );
             }
+        }
+    }
+
+    #[test]
+    fn excluded_file_keeps_direct_receiver_definition_after_graph_install() {
+        let project = TestProject::new();
+        project.write("active.go", "package sample\n");
+        let text = concat!(
+            "//go:build ignore\n\n",
+            "package sample\n",
+            "type Box struct { Item int }\n",
+            "func (b Box) Read() int { return b.Item }\n",
+        );
+        let path = project.write("excluded.go", text);
+        let mut engine = Engine::new(project.root.clone());
+        engine.open(path.clone(), text.into(), 1).unwrap();
+        for loaded in [false, true] {
+            if loaded {
+                let graph = project.workspace(&["active.go"], false);
+                assert!(graph.package_of_file(&path).is_none());
+                assert!(engine.install_workspace(engine.workspace_load(), graph));
+            }
+            let result = engine
+                .definition(&path, Position::new(4, 35), DefinitionKind::Declaration)
+                .unwrap();
+            let QueryProgress::Ready(Some((file, range))) = result else {
+                panic!("expected a file-local definition, loaded={loaded}");
+            };
+            assert_eq!(file, path);
+            assert_eq!(
+                range,
+                Range::new(Position::new(3, 18), Position::new(3, 22))
+            );
         }
     }
 
