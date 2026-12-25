@@ -1834,22 +1834,35 @@ impl<'w> Resolver<'w, '_> {
             let Some(ty) = self.infer_type(from, source, operand, depth + 1, 0)? else {
                 return Ok(None);
             };
-            return Ok(match (self.container(ty)?, result_index) {
-                (Some((Container::Array { element, .. }, 0 | 1)), 1)
-                | (Some((Container::Slice(element), 0)), 1)
-                | (Some((Container::Map { value: element, .. }, 0)), 1)
+            if ty.type_expression {
+                return Ok(None);
+            }
+            let Some(underlying) = self.underlying_type(ty)? else {
+                return Ok(None);
+            };
+            // range 函数的迭代变量来自 yield 参数，保留泛型实参和声明所在包。
+            if matches!(underlying.kind, TypeKind::Function { .. }) {
+                return self.iterator_element(underlying, result_index);
+            }
+            let TypeKind::Container(container, _) = underlying.kind else {
+                return Ok(None);
+            };
+            return Ok(match ((*container, underlying.pointers), result_index) {
+                ((Container::Array { element, .. }, 0 | 1), 1)
+                | ((Container::Slice(element), 0), 1)
+                | ((Container::Map { value: element, .. }, 0), 1)
                 | (
-                    Some((
+                    (
                         Container::Channel {
                             element,
                             receive: true,
                             ..
                         },
                         0,
-                    )),
+                    ),
                     0,
                 ) => Some(element),
-                (Some((Container::Map { key, .. }, 0)), 0) => Some(key),
+                ((Container::Map { key, .. }, 0), 0) => Some(key),
                 _ => None,
             });
         }
@@ -3755,6 +3768,45 @@ impl<'w> Resolver<'w, '_> {
         Ok(true)
     }
 
+    fn iterator_element(
+        &mut self,
+        iterator: TypeIdentity<'w>,
+        index: usize,
+    ) -> Result<Option<TypeIdentity<'w>>> {
+        if iterator.pointers != 0 {
+            return Ok(None);
+        }
+        let Some(mut function) = self.callable_components(iterator)? else {
+            return Ok(None);
+        };
+        if function.variadic || !function.results.is_empty() || function.parameters.len() != 1 {
+            return Ok(None);
+        }
+        let Some(callback) = self.underlying_type(function.parameters.remove(0))? else {
+            return Ok(None);
+        };
+        if callback.pointers != 0 {
+            return Ok(None);
+        }
+        let Some(mut yield_fn) = self.callable_components(callback)? else {
+            return Ok(None);
+        };
+        if yield_fn.variadic || yield_fn.parameters.len() > 2 || yield_fn.results.len() != 1 {
+            return Ok(None);
+        }
+        let Some(result) = self.resolve_alias(yield_fn.results.remove(0))? else {
+            return Ok(None);
+        };
+        // yield 必须返回预声明的 bool 或其别名，不能接受同名自定义类型。
+        if result.pointers != 0
+            || !matches!(&result.kind, TypeKind::Named { name, .. } if name == "bool")
+            || self.has_symbol(result.package, "bool")?
+        {
+            return Ok(None);
+        }
+        Ok(yield_fn.parameters.into_iter().nth(index))
+    }
+
     fn callable_components(
         &mut self,
         ty: TypeIdentity<'w>,
@@ -4161,6 +4213,78 @@ mod enumeration_tests {
                 }
             },
         );
+    }
+
+    #[test]
+    fn range_over_func_resolves_each_yield_parameter() {
+        let text = r#"package sample
+type Key struct{ Name string }
+type Item struct{ Name string }
+type Seq[T any] func(func(T) bool)
+type Seq2[K, V any] func(func(K, V) bool)
+type Continue = bool
+type Yield func(*Item) Continue
+type Walk func(Yield)
+func visit(seq Seq[Item], pairs Seq2[Key, *Item], walk Walk) {
+    for entry := range seq { _ = entry.Name }
+    for key, value := range pairs { _, _ = key.Name, value.Name }
+    for ptr := range walk { _ = ptr.Name }
+    for direct := range func(yield func(Item) bool) { yield(Item{}) } { _ = direct.Name }
+}
+"#;
+        with_resolver(text, |resolver, package, document| {
+            for (var, line) in [
+                ("entry", 2),
+                ("key", 1),
+                ("value", 2),
+                ("ptr", 2),
+                ("direct", 2),
+            ] {
+                let start = text.find(&format!("{var}.Name")).unwrap();
+                let receiver = document
+                    .root_node()
+                    .named_descendant_for_byte_range(start, start + var.len())
+                    .unwrap();
+                let field = resolver
+                    .selector(package, document.indexed(), receiver, "Name", 0)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(field.symbol.range.start.line, line, "{var}");
+            }
+        });
+    }
+
+    #[test]
+    fn range_over_func_rejects_invalid_iterators() {
+        for declaration in [
+            "func seq(yield func(Item) bool, extra int) {}",
+            "func seq(yield func(Item) bool) int { return 0 }",
+            "func seq(yield func(Item, Item, Item) bool) {}",
+            "func seq(yield func(Item)) {}",
+            "func seq(yield func(Item) *bool) {}",
+            "type Continue bool\nfunc seq(yield func(Item) Continue) {}",
+            "type bool int\nfunc seq(yield func(Item) bool) {}",
+            "var seq *func(func(Item) bool)",
+            "type seq func(func(Item) bool)",
+        ] {
+            let text = format!(
+                "package sample\ntype Item struct{{ Name string }}\n{declaration}\nfunc f() {{ for x := range seq {{ _ = x.Name }} }}\n"
+            );
+            with_resolver(&text, |resolver, package, document| {
+                let offset = text.find("x.Name").unwrap();
+                let x = document
+                    .root_node()
+                    .named_descendant_for_byte_range(offset, offset + 1)
+                    .unwrap();
+                assert!(
+                    resolver
+                        .infer_type(package, document.indexed(), x, 0, 0)
+                        .unwrap()
+                        .is_none(),
+                    "{declaration}"
+                );
+            });
+        }
     }
 
     #[test]
