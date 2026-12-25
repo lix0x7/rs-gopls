@@ -8,6 +8,7 @@ use super::query::QueryProgress;
 use super::snapshot::{DocumentSnapshot, EngineSnapshot};
 use super::source::{ReferenceQuery, is_declaration_name, is_test_source};
 use super::{Engine, QueryReadMemo};
+use crate::symbols::{TypeRefKind, type_ref};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DefinitionKind {
@@ -80,6 +81,37 @@ fn local_declaration(
     ))
 }
 
+// 包图尚未就绪时，只解析当前文件中直接声明的接收者成员。局部遮蔽和提升成员交给完整解析器。
+fn direct_receiver_member(
+    document: &DocumentSnapshot<'_>,
+    reference: ReferenceQuery<'_>,
+) -> Option<Range> {
+    let ReferenceQuery::Member { receiver, name } = reference else {
+        return None;
+    };
+    if receiver.kind() != "identifier" {
+        return None;
+    }
+    let binding = document.lexical_binding(receiver)?;
+    let parameters = binding.name.parent()?.parent()?;
+    if binding.scope?.child_by_field_name("receiver")? != parameters {
+        return None;
+    }
+    let ty = type_ref(binding.explicit_type?, document.text(), &|node| {
+        document.byte_range(node.byte_range())
+    })?;
+    let TypeRefKind::Named(owner) = ty.kind else {
+        return None;
+    };
+    if owner.qualifier.is_some() || ty.pointers > 1 {
+        return None;
+    }
+    let member = document
+        .declarations()
+        .member(&owner.name, &document.text()[name.byte_range()])?;
+    Some(member.range)
+}
+
 impl EngineSnapshot<'_> {
     #[cfg(test)]
     pub(crate) fn resolve_name(
@@ -121,6 +153,13 @@ impl EngineSnapshot<'_> {
             QueryProgress::Ready(Some(package)) => package,
             QueryProgress::Ready(None) => return Ok(QueryProgress::Ready(None)),
             QueryProgress::Pending(load) => {
+                if kind == DefinitionKind::Declaration
+                    && let Some(range) = direct_receiver_member(document, reference)
+                {
+                    record(probe, |counts| counts.definition_route = "local");
+                    let target = (document.path().to_owned(), range);
+                    return Ok(QueryProgress::Ready(Some(target)));
+                }
                 record(probe, |counts| counts.workspace_wait());
                 return Ok(QueryProgress::Pending(load));
             }
@@ -152,5 +191,86 @@ impl EngineSnapshot<'_> {
             });
         }
         Ok(QueryProgress::Ready(location))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestProject;
+
+    #[test]
+    fn direct_receiver_members_resolve_before_workspace_load() {
+        let project = TestProject::new();
+        let text = concat!(
+            "package sample\n",
+            "type Box[T any] struct { /* 😀 */ Item T }\n",
+            "func (b Box[T]) Read() T { return b.Item }\n",
+            "func (b *Box[T]) Use() { _ = b.Read() }\n",
+        );
+        let path = project.write("sample.go", text);
+        let mut engine = Engine::new(project.root.clone());
+        engine.open(path.clone(), text.into(), 1).unwrap();
+        for loaded in [false, true] {
+            if loaded {
+                assert!(engine.install_workspace(
+                    engine.workspace_load(),
+                    project.workspace(&["sample.go"], false),
+                ));
+            }
+            for (line, column, target_line, start) in [(2, 36, 1, 34), (3, 31, 2, 16)] {
+                let query = engine
+                    .definition(
+                        &path,
+                        Position::new(line, column),
+                        DefinitionKind::Declaration,
+                    )
+                    .unwrap();
+                let QueryProgress::Ready(Some((file, range))) = query else {
+                    panic!("expected definition on line {line}, loaded={loaded}");
+                };
+                assert_eq!(file, path);
+                assert_eq!(
+                    range,
+                    Range::new(
+                        Position::new(target_line, start),
+                        Position::new(target_line, start + 4),
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn indirect_and_shadowed_selectors_still_require_the_graph() {
+        let project = TestProject::new();
+        let text = concat!(
+            "package sample\n",
+            "type Base struct { Promoted int }\n",
+            "type Box struct { Base; Item int }\n",
+            "func (b *Box) Use(other Box) {\n",
+            "  _ = b.Promoted\n",
+            "  _ = b.Other()\n",
+            "  _ = other.Item\n",
+            "  { b := struct{ Item int }{}; _ = b.Item }\n",
+            "  _ = func(b Box) int { return b.Item }\n",
+            "  _ = b.Item\n",
+            "}\n",
+        );
+        let path = project.write("sample.go", text);
+        let mut engine = Engine::new(project.root.clone());
+        engine.open(path.clone(), text.into(), 1).unwrap();
+        for (line, code) in text.lines().enumerate().skip(4).take(5) {
+            let column = code.rfind('.').unwrap() + 1;
+            let position = Position::new(line as u32, column as u32);
+            let query = engine
+                .definition(&path, position, DefinitionKind::Declaration)
+                .unwrap();
+            assert!(matches!(query, QueryProgress::Pending(_)), "{code}");
+        }
+        let query = engine
+            .definition(&path, Position::new(9, 8), DefinitionKind::Type)
+            .unwrap();
+        assert!(matches!(query, QueryProgress::Pending(_)));
     }
 }
