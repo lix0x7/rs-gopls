@@ -95,12 +95,6 @@ impl<'w> TypeIdentity<'w> {
         )
     }
 
-    fn lexical_parameter(package: &'w Package, binding: Node<'_>, name: &str) -> Self {
-        let mut parameter = Self::new(package, TypeKind::Parameter(binding.start_byte()), 0);
-        parameter.type_parameter_name = Some(name.into());
-        parameter
-    }
-
     fn member_owner(&self) -> &Self {
         // *P 不继承 P 的约束方法。
         if self.pointers == 0 {
@@ -216,7 +210,7 @@ pub(super) type Substitutions<'w> = Vec<(String, Option<TypeIdentity<'w>>)>;
 enum TypeScope {
     Unscoped,
     Lexical,
-    Argument,
+    PreserveParameter,
 }
 
 enum DeclarationSelection<'a> {
@@ -2111,7 +2105,8 @@ impl<'w> Resolver<'w, '_> {
         {
             self.source_type_checked(from, source, binding.name)?
         } else if let Some(ty) = binding.explicit_type {
-            self.source_type_checked(from, source, ty)?
+            // 显式泛型调用的类型实参与值实参必须使用同一个词法参数身份。
+            self.source_type_with_scope(from, source, ty, TypeScope::PreserveParameter)?
         } else if let Some(initializer) = binding.initializer {
             if owner.is_some_and(|n| n.kind() == "const_spec") {
                 self.infer_type(from, source, initializer, depth + 1, binding.result_index)?
@@ -2241,12 +2236,20 @@ impl<'w> Resolver<'w, '_> {
             return Ok(None);
         };
         let mut ty = syntax;
-        while ty.kind() == "parenthesized_type" {
-            let Some(inner) = ty.named_child(0) else {
+        // *F[T](v) 的星号可能被解析进转换类型。仅在 F 为值时解引用调用结果。
+        let mut dereferences = 0u8;
+        while ty.kind() == "pointer_type" {
+            let (Some(inner), Some(count)) =
+                (symbols::only_named_child(ty), dereferences.checked_add(1))
+            else {
                 return Ok(None);
             };
             ty = inner;
+            dereferences = count;
         }
+        let Some(ty) = symbols::unparenthesized_type(ty) else {
+            return Ok(None);
+        };
         // The grammar can parse F[T](x), Box[T](x), and callbacks[i](x)
         // using the same node. The binding determines which operation it is.
         if ty.kind() == "generic_type"
@@ -2276,14 +2279,19 @@ impl<'w> Resolver<'w, '_> {
                 let Some(callee) = callee else {
                     return Ok(None);
                 };
-                return self.result_of_call(
+                let result = self.result_of_call(
                     from,
                     source,
                     callee,
                     CallArguments::Single(argument),
                     depth,
                     result_index,
-                );
+                )?;
+                return Ok(result.and_then(|mut ty| {
+                    ty.pointers = ty.pointers.checked_sub(dereferences)?;
+                    ty.addressable |= dereferences > 0;
+                    Some(ty)
+                }));
             }
         }
         if result_index == 0 {
@@ -2407,7 +2415,7 @@ impl<'w> Resolver<'w, '_> {
             return Ok(None);
         }
         let Some(ty) =
-            self.source_type_with_scope(caller, source, argument, TypeScope::Argument)?
+            self.source_type_with_scope(caller, source, argument, TypeScope::PreserveParameter)?
         else {
             return Ok(None);
         };
@@ -3027,18 +3035,14 @@ impl<'w> Resolver<'w, '_> {
                 self.inference_memo.transient();
             }
             // 类型实参保留声明身份与指针深度，约束只用于查找方法。
-            if scope == TypeScope::Argument
+            if scope == TypeScope::PreserveParameter
                 && matches!(owner.kind(), "type_parameter_declaration" | "type_elem")
             {
                 if !named.arguments.is_empty() {
                     return Ok(None);
                 }
-                let mut parameter =
-                    TypeIdentity::lexical_parameter(from, binding.name, &named.name);
+                let mut parameter = self.lexical_parameter(from, source, binding.name, true)?;
                 parameter.pointers = reference.pointers;
-                parameter.parameter_constraint = self
-                    .source_type_checked(from, source, binding.name)?
-                    .map(Arc::new);
                 return Ok(Some(parameter));
             }
             if owner.kind() == "type_elem" && reference.pointers == 0 {
@@ -3106,11 +3110,28 @@ impl<'w> Resolver<'w, '_> {
         Ok(self.type_dependency(result)?.flatten().map(|(ty, ..)| ty))
     }
 
+    fn lexical_parameter(
+        &mut self,
+        from: &'w Package,
+        source: &Source,
+        binding: Node<'_>,
+        capture_constraint: bool,
+    ) -> Result<TypeIdentity<'w>> {
+        let mut parameter = TypeIdentity::new(from, TypeKind::Parameter(binding.start_byte()), 0);
+        parameter.type_parameter_name = Some(node_text(binding, &source.text).into());
+        if capture_constraint {
+            parameter.parameter_constraint = self
+                .source_type_checked(from, source, binding)?
+                .map(Arc::new);
+        }
+        Ok(parameter)
+    }
+
     // Resolve at the declaration so a later declaration in an inner block
     // cannot change the meaning of a key or element. Bound the total work
     // even for branching chains of local aliases.
     fn local_declared_type(
-        &self,
+        &mut self,
         from: &'w Package,
         source: &Source,
         owner: Node<'_>,
@@ -3149,7 +3170,7 @@ impl<'w> Resolver<'w, '_> {
     /// Capture local types and parameters before resolving members by
     /// package name. A qualified name never denotes a local T.
     pub(super) fn lexical_type_arguments(
-        &self,
+        &mut self,
         from: &'w Package,
         source: &Source,
         ty: Node<'_>,
@@ -3159,7 +3180,7 @@ impl<'w> Resolver<'w, '_> {
     }
 
     fn lexical_substitutions(
-        &self,
+        &mut self,
         from: &'w Package,
         source: &Source,
         ty: Node<'_>,
@@ -3194,7 +3215,13 @@ impl<'w> Resolver<'w, '_> {
                                 self.local_declared_type(from, source, owner, remaining)?
                             }
                         } else {
-                            Some(TypeIdentity::lexical_parameter(from, binding.name, name))
+                            // 解析 P Cloner[P] 的约束时只捕获 P 本身，避免无限展开。
+                            Some(self.lexical_parameter(
+                                from,
+                                source,
+                                binding.name,
+                                ty.kind() != "type_constraint",
+                            )?)
                         };
                         substitutions.push((name.to_owned(), replacement));
                     }
@@ -4579,6 +4606,70 @@ mod enumeration_tests {
                 assert_eq!(method.is_some(), result == "P", "{expr}");
                 let members = resolver.visible_members(package, actual).unwrap();
                 assert_eq!(names(&members).contains(&"Read"), result == "P", "{expr}");
+            }
+        });
+    }
+
+    #[test]
+    fn explicit_calls_preserve_parameter_identity_and_nested_constraint_methods() {
+        let text = concat!(
+            "package sample\n",
+            "type Reader interface { Read() }\n",
+            "type Box[T any] struct{}\n",
+            "func (Box[T]) Get() T { panic(\"stub\") }\n",
+            "func identity[T any](v T) T { return v }\n",
+            "func use[P, Q Reader](p P, q Q, ptr *P, b Box[[]P]) {\n",
+            "    identity[P](p).Read()\n",
+            "    identity[P](q).Read()\n",
+            "    identity(p).Read()\n",
+            "    identity[*P](ptr).Read()\n",
+            "    (*identity[*P](ptr)).Read()\n",
+            "    Box[[]P].Get(b)[0].Read()\n",
+            "}\n",
+            "type Cloner[T any] interface { Read() T }\n",
+            "func recursive[P Cloner[P]](s []P) { s[0].Read() }\n",
+        );
+        with_resolver(text, |resolver, package, document| {
+            let source = document.indexed();
+            for (expr, pointers, declaration) in [
+                ("identity[P](p)", Some(0), "Read()"),
+                ("identity[P](q)", None, "Read()"),
+                ("identity(p)", Some(0), "Read()"),
+                ("identity[*P](ptr)", Some(1), "Read()"),
+                ("(*identity[*P](ptr))", Some(0), "Read()"),
+                ("Box[[]P].Get(b)[0]", Some(0), "Read()"),
+                ("s[0]", Some(0), "Read() T"),
+            ] {
+                let decl = text.find(declaration).unwrap();
+                let target = (
+                    document.path().to_owned(),
+                    document.byte_range(decl..decl + 4),
+                );
+                let start = text.find(&format!("{expr}.Read")).unwrap();
+                let end = start + expr.len();
+                let query = source.reference_at_offset(end + 1).unwrap();
+                let hit = resolver
+                    .declaration_location(package, source, query, document.path().parent().unwrap())
+                    .unwrap();
+                assert_eq!(hit, (pointers == Some(0)).then_some(target), "{expr}");
+                let node = document
+                    .root_node()
+                    .named_descendant_for_byte_range(start, end)
+                    .unwrap();
+                let result = resolver.infer_type(package, source, node, 0, 0).unwrap();
+                if pointers.is_none() {
+                    assert!(result.is_none(), "{expr}");
+                    continue;
+                }
+                let result = result.expect(expr);
+                assert_eq!(Some(result.pointers), pointers, "{expr}");
+                assert_eq!(result.type_parameter_name.as_deref(), Some("P"));
+                let members = resolver.visible_members(package, &result).unwrap();
+                assert_eq!(
+                    names(&members).contains(&"Read"),
+                    pointers == Some(0),
+                    "{expr}"
+                );
             }
         });
     }
