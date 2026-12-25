@@ -210,7 +210,7 @@ pub(super) type Substitutions<'w> = Vec<(String, Option<TypeIdentity<'w>>)>;
 enum TypeScope {
     Unscoped,
     Lexical,
-    PreserveParameter,
+    Constraint,
 }
 
 enum DeclarationSelection<'a> {
@@ -1834,6 +1834,39 @@ impl<'w> Resolver<'w, '_> {
         depth: usize,
         result_index: usize,
     ) -> Result<Option<TypeIdentity<'w>>> {
+        let mut result = self.infer_expression(from, source, expression, depth, result_index)?;
+        // 约束里的参数仅记录声明位置。结果再次成为表达式时再取一层约束，
+        // 让 P Cloner[P] 的连续调用可逐步解析，无需预先展开递归类型。
+        if let Some(ty) = &mut result
+            && let TypeKind::Parameter(offset) = ty.kind
+            && ty.parameter_constraint.is_none()
+            && let Some(name) = &ty.type_parameter_name
+            && std::ptr::eq(ty.package, from)
+            && let Some(binding) = source
+                .tree
+                .root_node()
+                .named_descendant_for_byte_range(offset, offset + name.len())
+            && binding.start_byte() == offset
+            && node_text(binding, &source.text) == name.as_ref()
+            && binding.parent().is_some_and(|owner| {
+                matches!(owner.kind(), "type_parameter_declaration" | "type_elem")
+            })
+        {
+            ty.parameter_constraint = self
+                .source_type_with_scope(from, source, binding, TypeScope::Constraint)?
+                .map(Arc::new);
+        }
+        Ok(result)
+    }
+
+    fn infer_expression(
+        &mut self,
+        from: &'w Package,
+        source: &Source,
+        expression: Node<'_>,
+        depth: usize,
+        result_index: usize,
+    ) -> Result<Option<TypeIdentity<'w>>> {
         if expression.kind() == "parenthesized_expression" {
             return match symbols::only_named_child(expression) {
                 Some(inner) => self.infer_type(from, source, inner, depth + 1, result_index),
@@ -2105,8 +2138,7 @@ impl<'w> Resolver<'w, '_> {
         {
             self.source_type_checked(from, source, binding.name)?
         } else if let Some(ty) = binding.explicit_type {
-            // 显式泛型调用的类型实参与值实参必须使用同一个词法参数身份。
-            self.source_type_with_scope(from, source, ty, TypeScope::PreserveParameter)?
+            self.source_type_checked(from, source, ty)?
         } else if let Some(initializer) = binding.initializer {
             if owner.is_some_and(|n| n.kind() == "const_spec") {
                 self.infer_type(from, source, initializer, depth + 1, binding.result_index)?
@@ -2125,11 +2157,6 @@ impl<'w> Resolver<'w, '_> {
         Ok(result.map(|mut ty| {
             ty.type_expression = owner.is_some_and(is_lexical_type_owner);
             ty.addressable = !ty.type_expression && owner.is_none_or(|n| n.kind() != "const_spec");
-            if owner.is_some_and(|node| {
-                matches!(node.kind(), "type_parameter_declaration" | "type_elem")
-            }) {
-                ty.type_parameter_name = Some(node_text(binding.name, &source.text).into());
-            }
             ty
         }))
     }
@@ -2414,9 +2441,7 @@ impl<'w> Resolver<'w, '_> {
             self.inference_memo.transient();
             return Ok(None);
         }
-        let Some(ty) =
-            self.source_type_with_scope(caller, source, argument, TypeScope::PreserveParameter)?
-        else {
+        let Some(ty) = self.source_type_checked(caller, source, argument)? else {
             return Ok(None);
         };
         if let TypeKind::Named { name, .. } = &ty.kind
@@ -3035,7 +3060,7 @@ impl<'w> Resolver<'w, '_> {
                 self.inference_memo.transient();
             }
             // 类型实参保留声明身份与指针深度，约束只用于查找方法。
-            if scope == TypeScope::PreserveParameter
+            if scope == TypeScope::Lexical
                 && matches!(owner.kind(), "type_parameter_declaration" | "type_elem")
             {
                 if !named.arguments.is_empty() {
@@ -3121,7 +3146,7 @@ impl<'w> Resolver<'w, '_> {
         parameter.type_parameter_name = Some(node_text(binding, &source.text).into());
         if capture_constraint {
             parameter.parameter_constraint = self
-                .source_type_checked(from, source, binding)?
+                .source_type_with_scope(from, source, binding, TypeScope::Constraint)?
                 .map(Arc::new);
         }
         Ok(parameter)
@@ -3253,6 +3278,29 @@ impl<'w> Resolver<'w, '_> {
         else {
             return Ok(None);
         };
+        // 接收者可以重命名类型参数。按声明顺序绑定，防止把约束里的 T 解析为同名包级类型。
+        let Some(list) = base
+            .parent()
+            .and_then(|ty| ty.child_by_field_name("type_arguments"))
+        else {
+            return Ok(None);
+        };
+        let arguments = explicit_type_arguments(list);
+        if arguments.len() != details.parameters.len() {
+            return Ok(None);
+        }
+        let mut substitutions = Vec::with_capacity(arguments.len());
+        for (formal, name) in details.parameters.iter().zip(arguments) {
+            if name.kind() != "type_identifier" {
+                return Ok(None);
+            }
+            let value = if node_text(name, &source.text) == "_" {
+                None
+            } else {
+                Some(self.lexical_parameter(from, source, name, false)?)
+            };
+            substitutions.push((formal.name.clone(), value));
+        }
         let foreground = self.indexes.foreground.is_some();
         let imports = match self.indexes.file_index(&file) {
             Ok(index) => &index.imports,
@@ -3262,8 +3310,14 @@ impl<'w> Resolver<'w, '_> {
                 return Ok(None);
             }
         };
-        let Some(ty) = materialize_type(self.workspace, from, &file, imports, reference, &[])
-        else {
+        let Some(ty) = materialize_type(
+            self.workspace,
+            from,
+            &file,
+            imports,
+            reference,
+            &substitutions,
+        ) else {
             return Ok(None);
         };
         let result = self.constraint_interface(ty);
@@ -4675,6 +4729,94 @@ mod enumeration_tests {
     }
 
     #[test]
+    fn parameter_values_and_recursive_results_keep_their_method_sets() {
+        let text = concat!(
+            "package sample\n",
+            "type Reader interface { Read() }\n",
+            "func identity[T any](v T) T { return v }\n",
+            "func use[P, Q Reader](p P, ptr *P, v any) {\n",
+            "    identity[P](P(p)).Read()\n",
+            "    identity[P](v.(P)).Read()\n",
+            "    identity[P](v.(Q)).Read()\n",
+            "    identity[P](*new(P)).Read()\n",
+            "    new(P).Read()\n",
+            "    (*new(P)).Read()\n",
+            "    (*identity[*P](new(P))).Read()\n",
+            "    (*identity[*P](v.(*P))).Read()\n",
+            "    (*identity[*P]((*P)(ptr))).Read()\n",
+            "}\n",
+            "type Source[T any] interface { Next() T }\n",
+            "func projected[P Reader, Q Source[P]](q Q) { q.Next().Read(); identity[Q](q).Next().Read() }\n",
+            "type Cloner[T any] interface { Next() T; Read() }\n",
+            "func recursive[P Cloner[P]](p P, s []P) {\n",
+            "    p.Next().Read(); p.Next().Next().Read(); P.Next(p).Read()\n",
+            "    s[0].Next().Read(); identity[P](p).Next().Read()\n",
+            "}\n",
+            "type Factory[T any] interface { Next() *T; Read() }\n",
+            "func pointer[P Factory[P]](f P) { (*f.Next()).Read(); f.Next().Read() }\n",
+            "type T struct { Read int }\n",
+            "type Holder[T Cloner[T]] struct{}\n",
+            "func (Holder[U]) use(u U) { u.Next().Next().Read(); U.Next(u).Read() }\n",
+            "type Duo[A Reader, B Source[A]] struct{}\n",
+            "func (*Duo[X,Y]) use(y Y) { identity[Y](y).Next().Read() }\n",
+            "type Bare[T Source[T]] struct{}\n",
+            "func (Bare[V]) use(v V) { _ = v.Next().Read }\n",
+        );
+        with_resolver(text, |resolver, package, document| {
+            let source = document.indexed();
+            for (expr, owner) in [
+                ("identity[P](P(p))", Some("Reader")),
+                ("identity[P](v.(P))", Some("Reader")),
+                ("identity[P](v.(Q))", None),
+                ("identity[P](*new(P))", Some("Reader")),
+                ("new(P)", None),
+                ("(*new(P))", Some("Reader")),
+                ("(*identity[*P](new(P)))", Some("Reader")),
+                ("(*identity[*P](v.(*P)))", Some("Reader")),
+                ("(*identity[*P]((*P)(ptr)))", Some("Reader")),
+                ("q.Next()", Some("Reader")),
+                ("identity[Q](q).Next()", Some("Reader")),
+                ("p.Next()", Some("Cloner")),
+                ("p.Next().Next()", Some("Cloner")),
+                ("P.Next(p)", Some("Cloner")),
+                ("s[0].Next()", Some("Cloner")),
+                ("identity[P](p).Next()", Some("Cloner")),
+                ("(*f.Next())", Some("Factory")),
+                ("f.Next()", None),
+                ("u.Next().Next()", Some("Cloner")),
+                ("U.Next(u)", Some("Cloner")),
+                ("identity[Y](y).Next()", Some("Reader")),
+                ("v.Next()", None),
+            ] {
+                let start = text.find(&format!("{expr}.Read")).unwrap();
+                let end = start + expr.len();
+                let target = owner.map(|name| {
+                    let offset = text.find(&format!("type {name}")).unwrap();
+                    let decl = offset + text[offset..].find("Read()").unwrap();
+                    (
+                        document.path().to_owned(),
+                        document.byte_range(decl..decl + 4),
+                    )
+                });
+                let query = source.reference_at_offset(end + 1).unwrap();
+                let hit = resolver
+                    .declaration_location(package, source, query, document.path().parent().unwrap())
+                    .unwrap();
+                assert_eq!(hit, target, "{expr}");
+                let node = document
+                    .root_node()
+                    .named_descendant_for_byte_range(start, end)
+                    .unwrap();
+                let result = resolver.infer_type(package, source, node, 0, 0).unwrap();
+                let members = result
+                    .map(|ty| resolver.visible_members(package, &ty).unwrap())
+                    .unwrap_or_default();
+                assert_eq!(names(&members).contains(&"Read"), owner.is_some(), "{expr}");
+            }
+        });
+    }
+
+    #[test]
     fn type_parameter_method_expressions_retain_their_explicit_receiver() {
         with_resolver(
             concat!(
@@ -4730,8 +4872,9 @@ mod enumeration_tests {
                             receiver.type_parameter_name.as_deref(),
                             Some(&spelling[..1])
                         );
+                        assert!(matches!(&receiver.kind, TypeKind::Parameter(_)));
                         assert!(
-                            matches!(&receiver.kind, TypeKind::Named { name, .. } if name == "Contract")
+                            matches!(&receiver.member_owner().kind, TypeKind::Named { name, .. } if name == "Contract")
                         );
                     }
                 }
